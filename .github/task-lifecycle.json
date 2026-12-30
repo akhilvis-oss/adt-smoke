@@ -14,7 +14,8 @@
       "draft": [
         "owner",
         "product",
-        "workflow"
+        "workflow",
+        "runner"
       ],
       "blocked": [
         "owner",
@@ -31,6 +32,9 @@
         "owner"
       ],
       "accepted": [
+        "owner"
+      ],
+      "merged": [
         "owner"
       ]
     },
@@ -54,6 +58,12 @@
       ],
       "dispatched": [
         "runner"
+      ],
+      "merged": [
+        "owner"
+      ],
+      "draft": [
+        "owner"
       ]
     },
     "dispatched": {
@@ -82,6 +92,12 @@
       ],
       "in-progress": [
         "runner"
+      ],
+      "merged": [
+        "owner"
+      ],
+      "draft": [
+        "owner"
       ]
     },
     "in-progress": {
@@ -110,6 +126,12 @@
       ],
       "committed": [
         "runner"
+      ],
+      "merged": [
+        "owner"
+      ],
+      "draft": [
+        "owner"
       ]
     },
     "committed": {
@@ -141,6 +163,12 @@
       ],
       "in-review": [
         "runner"
+      ],
+      "merged": [
+        "owner"
+      ],
+      "draft": [
+        "owner"
       ]
     },
     "in-review": {
@@ -172,6 +200,12 @@
       ],
       "needs-primary": [
         "runner"
+      ],
+      "merged": [
+        "owner"
+      ],
+      "draft": [
+        "owner"
       ]
     },
     "changes-requested": {
@@ -203,6 +237,12 @@
       ],
       "in-progress": [
         "runner"
+      ],
+      "merged": [
+        "owner"
+      ],
+      "draft": [
+        "owner"
       ]
     },
     "needs-primary": {
@@ -234,6 +274,12 @@
       ],
       "dispatched": [
         "runner"
+      ],
+      "merged": [
+        "owner"
+      ],
+      "draft": [
+        "owner"
       ]
     },
     "blocked": {
@@ -252,6 +298,12 @@
         "owner"
       ],
       "accepted": [
+        "owner"
+      ],
+      "merged": [
+        "owner"
+      ],
+      "draft": [
         "owner"
       ]
     },
@@ -278,7 +330,11 @@
       ],
       "merged": [
         "workflow",
-        "runner"
+        "runner",
+        "owner"
+      ],
+      "draft": [
+        "owner"
       ]
     },
     "pr-open": {
@@ -303,7 +359,11 @@
         "owner"
       ],
       "merged": [
-        "workflow"
+        "workflow",
+        "owner"
+      ],
+      "draft": [
+        "owner"
       ]
     },
     "accepted": {
@@ -328,7 +388,8 @@
         "owner"
       ],
       "merged": [
-        "workflow"
+        "workflow",
+        "owner"
       ]
     },
     "merged": {
@@ -389,5 +450,6 @@
       "acceptance_criteria_change",
       "story_approval"
     ]
-  }
+  },
+  "lifecycle_workflow": ".github/workflows/task-lifecycle.yml"
 }

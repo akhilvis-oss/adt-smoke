@@ -7,7 +7,6 @@ import contextlib
 import datetime as dt
 import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -24,6 +23,7 @@ import urllib.request
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 try:
+    from lifecycle import app_tokens
     from lifecycle import private_content as check
 except (ImportError, OSError, SyntaxError):
     raise SystemExit(
@@ -33,6 +33,9 @@ except (ImportError, OSError, SyntaxError):
 
 PREFIX = "<!-- agentic-lifecycle-v1\n"
 SUFFIX = "\n-->"
+SUPPORTED_RECORD_VERSIONS = frozenset({1})
+LIFECYCLE_WORKFLOW = ".github/workflows/task-lifecycle.yml"
+WORKFLOW_RECORD_CUTOFF = "2026-11-30T14:08:25Z"
 STATES = {
     "draft",
     "approved",
@@ -48,21 +51,66 @@ STATES = {
     "accepted",
     "merged",
 }
+STATUS_NAMES = {name: name for name in STATES}
 SHA = re.compile(r"[0-9a-f]{40}")
 ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?")
+
+
+class IntegrityError(ValueError):
+    """Durable local bindings changed; never isolate as a story bug."""
+
+    integrity_error = True
+
+
+class StatusLabelError(ValueError):
+    """An issue has no unambiguous known lifecycle state."""
 
 
 class Unavailable(RuntimeError):
     pass
 
 
+class PermissionRefused(Unavailable):
+    """GitHub refused a read with HTTP 403."""
+
+
 class TransitionRejected(ValueError):
     """A policy rejection, distinct from malformed data or programming errors."""
 
 
+class WorkflowRecordConflict(ValueError):
+    """Different bound workflow records disagree about the same decision."""
+
+    def __init__(self, issue, event):
+        super().__init__("Verified workflow records disagree")
+        self.issue, self.event = issue, event
+
+
 class Uncertain(Unavailable):
     """A write may have reached GitHub; never blindly repeat it."""
+
+
+def read_statuses_version(path, *, missing=False):
+    """Read data only; candidates predating this file require version one."""
+    try:
+        value = Path(path).read_bytes()
+    except FileNotFoundError:
+        if missing and not Path(path).is_symlink():
+            return 1
+        raise
+    if not re.fullmatch(rb"[1-9][0-9]*\n?", value):
+        raise ValueError("Malformed statuses version")
+    return int(value)
+
+
+try:
+    REQUIRED_STATUSES_VERSION = read_statuses_version(Path(__file__).with_name("statuses-version"))
+except (OSError, ValueError):
+    raise SystemExit(
+        "Lifecycle guard unavailable: cannot load lifecycle/statuses-version; "
+        "restore the lifecycle package from the same kit release."
+    ) from None
 
 
 def now():
@@ -70,6 +118,8 @@ def now():
 
 
 def stamp(value):
+    if not isinstance(value, str):
+        raise ValueError("Timestamp requires a string")
     value = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
     if value.tzinfo is None:
         raise ValueError("Timestamp requires timezone")
@@ -146,6 +196,18 @@ def key(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def validate_base_branch(name):
+    """Check a short Git branch name before fetching or resolving refs/heads/."""
+    if (not isinstance(name, str) or not name or name in {"HEAD", "@"}
+            or name.startswith("-") or name.endswith(".") or ".." in name or "@{" in name
+            or re.search(r"[\x00-\x20\x7f~^:?*\[\\]", name)
+            or any(not part or part.startswith(".") or part.endswith(".lock")
+                   for part in name.split("/"))):
+        raise ValueError("Invalid base branch. Set base_branch to a valid Git branch name.")
+    if name == "runner" or name.startswith("runner/"):
+        raise ValueError("Invalid base branch. The service reserves runner and runner/ branches.")
+
+
 def load_config(path, *, local=True):
     cfg = read(path)
     if "policy_file" in cfg:
@@ -163,15 +225,34 @@ def load_config(path, *, local=True):
             "token_env",
             "product_token_env",
             "app_auth",
+            "upgrade",
+            "system_retry_minutes",
         }
-        if not set(cfg) <= local_fields:
+        if not set(cfg) <= local_fields | {"digest_config"}:
             raise ValueError("Public policy fields belong in the policy file")
         policy = read(cfg["policy_file"])
         if set(policy) & local_fields:
             raise ValueError("Private settings must not appear in public policy")
         cfg = {**policy, **cfg}
+    version = cfg.get("statuses_version", 1)
+    if type(version) is not int or version != REQUIRED_STATUSES_VERSION:
+        raise ValueError(f"statuses_version must be integer {REQUIRED_STATUSES_VERSION}")
+    cfg["statuses_version"] = version
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", cfg.get("repository", "")):
         raise ValueError("Explicit repository required")
+    workflow_path = cfg.get("lifecycle_workflow", LIFECYCLE_WORKFLOW)
+    if not isinstance(workflow_path, str) or not re.fullmatch(
+        r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", workflow_path
+    ):
+        raise ValueError("Invalid lifecycle workflow path")
+    if "upgrade" in cfg:
+        from lifecycle.upgrade import validate
+        validate(cfg["upgrade"])
+    schedule = cfg.get("system_retry_minutes", [5, 20, 60])
+    if (not isinstance(schedule, list) or len(schedule) > 5
+            or any(type(n) is not int or not 1 <= n <= 1440 for n in schedule)):
+        raise ValueError("system_retry_minutes must contain 0 to 5 integers from 1 to 1440")
+    cfg["system_retry_minutes"] = schedule
     roles = cfg.get("actors", {})
     if set(roles) != {"owner", "runner", "product", "workflow"}:
         raise ValueError("Four explicit actor roles required")
@@ -291,12 +372,29 @@ def is_report(cfg, issue):
     )
 
 
-def state(issue):
+def is_support_issue(issue, events):
+    """Skip bug reports and questions that have never entered the lifecycle."""
+    labels = {x["name"] if isinstance(x, dict) else x for x in issue.get("labels", [])}
+    # The current label can appear before its event reaches the history API.
+    if not labels & {"bug", "question"} or any(label.startswith("status:") for label in labels):
+        return False
+    return not any(
+        event.get("event") in {"labeled", "unlabeled"}
+        and (event.get("label") or {}).get("name", "").startswith("status:")
+        for event in events
+    )
+
+
+def status_labels(issue):
     names = [x["name"] if isinstance(x, dict) else x for x in issue.get("labels", [])]
-    statuses = [x[7:] for x in names if x.startswith("status:")]
-    if len(statuses) != 1 or statuses[0] not in STATES:
-        raise ValueError("Issue needs exactly one known status label")
-    return statuses[0]
+    return sorted(x for x in names if x.startswith("status:"))
+
+
+def state(issue):
+    statuses = status_labels(issue)
+    if len(statuses) != 1 or statuses[0][7:] not in STATUS_NAMES:
+        raise StatusLabelError("Issue needs exactly one known status label")
+    return STATUS_NAMES[statuses[0][7:]]
 
 
 def has_role(cfg, identity, role):
@@ -304,6 +402,7 @@ def has_role(cfg, identity, role):
 
 
 def permitted(cfg, source, target, actor):
+    source, target = STATUS_NAMES.get(source), STATUS_NAMES.get(target)
     allowed = cfg["transitions"].get(source, {}).get(target, [])
     if target == "approved" and actor != cfg["actors"]["owner"]:
         return False
@@ -316,7 +415,18 @@ def permitted(cfg, source, target, actor):
     return any(has_role(cfg, actor, role) for role in allowed)
 
 
-def public_record(
+def public_record(cfg, *args, **kwargs):
+    """New records use only the current STATES names."""
+    return _record(STATES, cfg, *args, **kwargs)
+
+
+def workflow_record(cfg, *args, **kwargs):
+    """Issue-workflow records carry the current run attempt outside their key."""
+    return public_record(cfg, *args, run=cfg.get("_issues_workflow_run"), **kwargs)
+
+
+def _record(
+    accepted_names,
     cfg,
     issue,
     job,
@@ -339,14 +449,18 @@ def public_record(
     stop_save_failed=False,
     conflict_files=None,
     stop_details=None,
+    exception_class=None,
+    function=None,
+    run=None,
 ):
+    mapped_target = STATUS_NAMES.get(target)
     if (
         type(issue) is not int
         or issue < 1
         or not ID.fullmatch(job)
         or type(round_number) is not int
         or not 0 <= round_number <= 3
-        or target not in STATES
+        or target not in accepted_names
         or commit is not None
         and not SHA.fullmatch(commit)
         or event is not None
@@ -359,6 +473,7 @@ def public_record(
         "guard",
         "assumption",
         "approval",
+        "finish",
         "clarification",
     }:
         raise ValueError("Unknown record kind")
@@ -366,11 +481,11 @@ def public_record(
         raise ValueError("Unknown review outcome")
     if pr is not None and (type(pr) is not int or pr < 1):
         raise ValueError("Invalid PR number")
-    if gate not in {None, "pass", "fail", "pending", "unavailable"}:
+    if gate not in {None, "pass", "fail", "pending", "unavailable", "not_checked"}:
         raise ValueError("Invalid gate result")
     if kind == "approval":
         if (
-            target != "approved"
+            mapped_target != "approved"
             or approved_by != cfg["actors"]["owner"]
             or event is None
             or not isinstance(scope_sha256, str)
@@ -379,12 +494,21 @@ def public_record(
             raise ValueError("Approval needs owner event and scope digest")
     elif scope_sha256 is not None or approved_by is not None:
         raise ValueError("Approval metadata only belongs to approval records")
+    if kind == "finish" and (
+        mapped_target != "merged" or event is None or reason != "finished_by_owner"
+        or job != "owner-finish" or round_number != 0 or commit is not None
+        or pr is not None or gate is not None or outcome is not None
+        or severities not in (None, {}) or owner_question is not None
+        or failed_tests is not None or continuation or stop_save_failed
+        or conflict_files is not None or stop_details is not None
+    ):
+        raise ValueError("Finish needs an owner label event and fixed metadata")
     counts = severities or {}
     if set(counts) - {"P0", "P1", "P2"} or any(
         type(n) is not int or n < 0 for n in counts.values()
     ):
         raise ValueError("Invalid severity counts")
-    if target in {"blocked", "needs-owner", "needs-primary"}:
+    if mapped_target in {"blocked", "needs-owner", "needs-primary"}:
         reason = reason or "execution_failed"
         if reason not in STOP_REASONS:
             raise ValueError("Unknown stop reason")
@@ -425,8 +549,13 @@ def public_record(
             scope_sha256,
         ]
     )
+    if run is not None:
+        if (not isinstance(run, dict) or set(run) != {"id", "attempt"}
+                or any(type(value) is not int or value < 1 for value in run.values())):
+            raise ValueError("Invalid workflow run binding")
+        record["run"] = run
     if owner_question is not None or failed_tests is not None:
-        if target not in {"blocked", "needs-owner", "needs-primary"}:
+        if mapped_target not in {"blocked", "needs-owner", "needs-primary"}:
             raise ValueError("Stop details require a stopped task")
         if owner_question is not None:
             if isinstance(owner_question, str):
@@ -440,7 +569,8 @@ def public_record(
             record["failed_tests"] = failed_tests
         record["key"] = key([record["key"], owner_question, failed_tests])
     if continuation or stop_save_failed:
-        if (target not in {"blocked", "needs-owner"}
+        if (mapped_target not in {"blocked", "needs-owner"}
+                and not (mapped_target == "draft" and reason == "owner_withdrew")
                 or type(continuation) is not bool or type(stop_save_failed) is not bool
                 or continuation and commit is None):
             raise ValueError("Invalid stop preservation details")
@@ -458,21 +588,47 @@ def public_record(
         record["conflict_files"] = conflict_files
         record["key"] = key([record["key"], conflict_files])
     if stop_details is not None:
-        if target not in {"blocked", "needs-owner", "needs-primary"}:
+        if mapped_target not in {"blocked", "needs-owner", "needs-primary"}:
             raise ValueError("Stop details require a stopped task")
         record["stop_details"] = public_stop_details(cfg, stop_details)
         record["key"] = key([record["key"], record["stop_details"]])
+    if exception_class is not None or function is not None:
+        if (reason != "unexpected_error"
+                or exception_class is not None and (not isinstance(exception_class, str)
+                    or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", exception_class))
+                or function is not None and (not isinstance(function, str)
+                    or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", function))):
+            raise ValueError("Invalid unexpected error metadata")
+        if exception_class is not None:
+            record["exception_class"] = exception_class
+        if function is not None:
+            record["function"] = function
+        record["key"] = key([record["key"], exception_class, function])
     return record
 
 
+STORY_APPROVAL_STOPS = ("story_author_untrusted", "story_hidden_content")
+
 # Fixed reason codes; agent prose is sanitized separately before publication.
 STOP_REASONS = {
+    "story_author_untrusted": "Only stories written by the owner or the product agent can be approved. Owner: copy what you want into a new story and approve that.",
+    "story_hidden_content": "The story contains hidden text. Owner: remove it and approve again.",
+    "runner_evidence_missing": "The last correction round changed no files and the review still needs changes, usually because it asked for evidence the runner's own checks don't produce. Owner: read the findings; if they name a check, add it to the runner's required check commands, then re-approve to continue from the saved work.",
+    "agent_sign_in_failed": "The agent couldn't sign in. Owner: ask the operator to restore the agent's sign-in, then re-approve.",
+    "agent_usage_limit": "The agent reached its usage limit. Owner: re-approve once the limit resets.",
+    "dependency_closed_unmerged": "A dependency could not be used. Owner: reconcile the dependency and re-approve.",
+    "workflow_record_conflict": "Verified lifecycle records disagree about one decision. Owner: inspect the workflow history before re-approving.",
+    "unexpected_error": "An unexpected error stopped this story only. Owner: ask the operator to investigate, then re-approve.",
+    "readiness_question": 'Readiness needs your decision before building. Owner: answer under "Owner decisions", then re-approve.',
+    "checks_worktree_changed": "The worktree changed while the required checks ran. Owner: re-approve to build the story again.",
     "commit_refused": "The runner refused to commit this change. This kind of change needs an owner-delivered PR. Owner: arrange that PR before re-approving.",
-    "delivery_disabled": "Delivery is off for this repository. Owner: enable delivery in the service configuration, then use the Continue from block and re-approve to publish the reviewed work.",
+    "delivery_disabled": "Delivery is off for this repository. Owner: enable delivery in the service configuration, then re-approve to publish the reviewed work.",
     "delivery_configuration_invalid": "Delivery settings are incomplete. Nothing was dispatched. Ask the operator to configure complete delivery settings or explicitly turn delivery off, then re-approve.",
-    "continuation_commit_unrecorded": "The named commit is not verified saved work from a permitted stop on this issue. Owner: use the commit from a valid continuation comment, or remove the section and re-approve to restart fresh.",
-    "continuation_conflict": "Saved work conflicts with the target branch. Owner: arrange conflict resolution before re-approving, or remove the section to restart fresh.",
-    "continuation_limit": "This story has reached its two-continuation limit. Owner: restart fresh (remove the Continue from section and re-approve), or split the story.",
+    "continuation_commit_unrecorded": "The latest saved work could not be verified on this issue. Owner: ask the operator to reconcile it, or add Restart: fresh under Owner decisions and re-approve.",
+    "continuation_conflict": "Saved work conflicts with the target branch. Owner: arrange conflict resolution before re-approving, or add Restart: fresh under Owner decisions and re-approve.",
+    "continuation_limit": "This story has reached its two-continuation limit without new information. Owner: add the missing information under Owner decisions and re-approve, restart fresh (add Restart: fresh under Owner decisions and re-approve), or split the story.",
+    "owner_withdrew": "The owner withdrew this story. Owner: re-approve to start it again.",
+    "pr_open_reapproval": "This story has an open PR. Owner: close the PR and re-approve to rebuild, or merge it and add `status:merged` to finish.",
     "continuation_not_applied": "The continued commit is missing from the built head. Owner: reconcile the history before re-approving.",
     "owner_question": 'The builder needs your decision. Owner: add the answer to the story under "Owner decisions", then re-approve.',
     "question_withheld": 'The builder asked a question containing potentially private content, so it could not be published. Owner: write "Please ask a public-safe question" under "Owner decisions", then re-approve.',
@@ -485,7 +641,7 @@ STOP_REASONS = {
     "approval_not_attested": "Approval could not be verified and its label was removed. Owner: resolve conflicting labels, then remove and re-add status:approved to re-approve.",
     "owner_requested_stop": "The task was stopped by a permitted label change. Owner: add any decision under Owner decisions, resolve the reason for stopping, then re-approve.",
     "repository_evidence": "Repository evidence is available, but the task still needs your decision. Owner: answer under Owner decisions, then re-approve.",
-    "prerequisite_failed": "A required tool or safety check couldn't run or failed; owner: fix the prerequisite and authorize a new task.",
+    "prerequisite_failed": "A required tool or safety check couldn't run or failed. Owner: fix it, then re-approve to start again.",
     "assignment_preflight": "Assignment safety checks stopped the task; owner: reconcile the assignment before authorizing a new task.",
     "worker_reported_blocked": "The builder could not finish a required check; owner: ask the operator to fix setup, then re-approve.",
     "reviewer_reported_blocked": "Independent review could not accept the work; owner: resolve the outstanding review before authorizing further correction.",
@@ -493,6 +649,11 @@ STOP_REASONS = {
     "publication_failed": "Publishing the reviewed work failed; owner: reconcile GitHub before retrying.",
     "publication_uncertain": "Publishing may have completed; owner: inspect GitHub before retrying.",
     "stale_head": "The reviewed head changed; owner: arrange a fresh review.",
+    "pr_evidence_incomplete": "The pull request's review sections from the runner's public evidence are missing, repeated or not public-safe for the tier its changes need. Owner: fix the runner's public evidence, then re-approve to rebuild from the saved work.",
+    "requirement_ids_unsupported": "This project's gate rules require requirement IDs, which runner pull requests don't support yet. Owner: set `requirement_ids` to null in the gate rules, then re-approve, or deliver this story by hand.",
+    "requirement_ids_invalid": "The story's Requirement IDs section doesn't match this project's gate rules: each criterion needs one line with explicit, allowed IDs. Owner: fix the section, then re-approve.",
+    "story_criteria_unreadable": "The story's acceptance criteria can't be read reliably: a code block inside them contains a heading, a `---` line or an AC line, or the AC lines are missing or repeated. Owner: move code samples like that out of Acceptance criteria, then re-approve.",
+    "requirement_ids_missing": "This change needs control-critical review, and this project's gate requires requirement IDs, but the approved story has none. Owner: add a Requirement IDs section mapping each criterion (for example `- AC-1: ID`), then re-approve to rebuild from the saved work.",
     "gate_category_higher": "The gate requires a higher review category; owner: reconcile the review evidence.",
     "required_check_failed": "A runner or pull request check failed; owner: inspect the checks before authorizing correction.",
     "merge_conditions_missing": "Required merge evidence is missing; owner: reconcile the evidence before merging.",
@@ -501,10 +662,67 @@ STOP_REASONS = {
     "pr_closed_unmerged": "The pull request closed without merging; owner: decide whether further work is needed.",
     "approved_scope_changed": "The approved scope changed; owner: review the new scope and approve it before further work.",
 }
+# Explicit classification: adding a reason requires choosing its kind here.
+# Keep reason texts and persisted records independent of this presentation table.
+STOP_KINDS = {
+    "story_author_untrusted": "Needs your decision",
+    "story_hidden_content": "Needs a fix",
+    "runner_evidence_missing": "Needs a fix",
+    "agent_sign_in_failed": "Waiting on the system",
+    "agent_usage_limit": "Waiting on the system",
+    "dependency_closed_unmerged": "Needs your decision",
+    "unexpected_error": "Needs a fix",
+    "workflow_record_conflict": "Needs a fix",
+    "readiness_question": "Needs your decision",
+    "checks_worktree_changed": "Needs a fix",
+    "owner_question": "Needs your decision",
+    "question_withheld": "Needs your decision",
+    "scope_change": "Needs your decision",
+    "acceptance_criteria_change": "Needs your decision",
+    "story_approval": "Needs your decision",
+    "clarification_unverified": "Needs your decision",
+    "product_request_unclassified": "Needs your decision",
+    "repository_evidence": "Needs your decision",
+    "approved_scope_changed": "Needs your decision",
+    "pr_closed_unmerged": "Needs your decision",
+    "owner_requested_stop": "Needs your decision",
+    "continuation_limit": "Needs your decision",
+    "pr_open_reapproval": "Needs your decision",
+    "owner_withdrew": "Needs your decision",
+    "owner_merge_required": "Needs your merge",
+    "commit_refused": "Needs a fix",
+    "delivery_disabled": "Needs a fix",
+    "delivery_configuration_invalid": "Needs a fix",
+    "continuation_commit_unrecorded": "Needs a fix",
+    "continuation_conflict": "Needs a fix",
+    "continuation_not_applied": "Needs a fix",
+    "invalid_status_change": "Needs a fix",
+    "approval_not_attested": "Needs a fix",
+    "prerequisite_failed": "Needs a fix",
+    "assignment_preflight": "Needs a fix",
+    "worker_reported_blocked": "Needs a fix",
+    "reviewer_reported_blocked": "Needs a fix",
+    "execution_failed": "Needs a fix",
+    "publication_failed": "Needs a fix",
+    "publication_uncertain": "Needs a fix",
+    "stale_head": "Needs a fix",
+    "pr_evidence_incomplete": "Needs a fix",
+    "requirement_ids_unsupported": "Needs a fix",
+    "requirement_ids_invalid": "Needs a fix",
+    "story_criteria_unreadable": "Needs a fix",
+    "requirement_ids_missing": "Needs your decision",
+    "gate_category_higher": "Needs a fix",
+    "required_check_failed": "Needs a fix",
+    "merge_conditions_missing": "Needs a fix",
+    "auto_merge_disable_uncertain": "Needs a fix",
+}
 for _check, _label in {
     "preflight": "Preflight", "build": "Build", "story_tests": "Story tests",
     "runner_checks": "Runner checks", "prerequisite": "A required prerequisite",
 }.items():
+    STOP_KINDS["worker_" + _check] = "Needs a fix"
+    STOP_KINDS["worker_" + _check + "_unavailable"] = "Waiting on the system"
+    STOP_KINDS["worker_" + _check + "_unrelated_failure"] = "Needs a fix"
     STOP_REASONS["worker_" + _check] = (
         _label + ": worker reported blocked without a specific cause; "
         "owner: ask the operator to resolve the failed check, then re-approve."
@@ -519,10 +737,17 @@ for _check, _label in {
         "owner: resolve the existing failure and authorize a new task."
     )
     for _attempts in range(1, 11):
+        STOP_KINDS[f"worker_{_check}_attempts_exhausted_{_attempts}"] = "Needs a fix"
         STOP_REASONS[f"worker_{_check}_attempts_exhausted_{_attempts}"] = (
             f"{_label} still failing after {_attempts} check attempts; "
             "owner: arrange further correction and authorize a new task."
         )
+
+
+def stop_notice(reason, body):
+    """Add the kind only at transport time; non-stop prose stays unchanged."""
+    kind = STOP_KINDS.get(reason)
+    return kind + ": " + body if kind else body
 
 
 def inert_mentions(text):
@@ -650,8 +875,16 @@ def safe_failures(value):
             or type(value["count"]) is not int or value["count"] < 1
             or not isinstance(value["names"], list)):
         return None
-    names = list(dict.fromkeys(n for n in value["names"]
-                              if isinstance(n, str) and re.fullmatch(r"test_[a-zA-Z0-9_]{1,100}", n)))[:5]
+    names = []
+    for node in value["names"]:
+        if not isinstance(node, str):
+            continue
+        # Never treat "::" inside a parameter value as a function separator.
+        match = re.fullmatch(r"(?:[^\[\]\r\n]+::)?(test_[a-zA-Z0-9_]{1,100})(?:\[.*\])?", node)
+        if match and match[1] not in names:
+            names.append(match[1])
+            if len(names) == 5:
+                break
     return {"count": value["count"], "names": names}
 
 
@@ -659,6 +892,12 @@ def record_body(record):
     explanation = ""
     if record["to"] in {"blocked", "needs-owner", "needs-primary"}:
         explanation = STOP_REASONS.get(record.get("reason"), STOP_REASONS["execution_failed"]) + "\n"
+        if record.get("reason") == "prerequisite_failed" and record.get("continuation"):
+            explanation = "A required tool or safety check couldn't run or failed. Owner: fix it, then re-approve.\n"
+        if record.get("reason") == "unexpected_error" and record.get("function"):
+            explanation = ("An unexpected error stopped this story only, in "
+                           + record["function"]
+                           + ". Owner: ask the operator to investigate, then re-approve.\n")
         if record.get("owner_question"):
             explanation += "\nBuilder question (verbatim):\n" + "\n".join(
                 "> " + line for line in record["owner_question"].split("\n")
@@ -683,6 +922,9 @@ def record_body(record):
                                  for name in details["refusal"]["paths"]) + "\n"
         if details["refusal"].get("more"):
             explanation += f"and {details['refusal']['more']} more refused paths [truncated]\n"
+    if record.get("reason") == "owner_withdrew":
+        explanation = ("The owner withdrew this story. Its work is saved. Owner: re-approve to continue from it."
+                       if record.get("continuation") else STOP_REASONS["owner_withdrew"]) + "\n"
     tail = ""
     if record.get("conflict_files"):
         explanation += "\nConflicting files (repository-relative):\n" + "\n".join(
@@ -690,10 +932,9 @@ def record_body(record):
         ) + "\n"
     if record.get("stop_save_failed"):
         explanation += "\nThe builder's work couldn't be saved completely; owner: ask the operator to reconcile it.\n"
-    if record.get("continuation"):
-        tail = ("\n\n### Continue from\nCommit: " + record["commit"]
-                + "\nPaste this into the story and re-approve to continue from this work once #110 is in place; "
-                  "without it, re-approval starts fresh.")
+    if record.get("continuation") and record.get("reason") != "owner_withdrew":
+        tail = ("\n\nSaved work is available. Re-approve to continue it, or add "
+                "Restart: fresh under Owner decisions and re-approve to restart fresh.")
     return (
         "Task lifecycle record (public details; no approval implied).\n"
         + explanation
@@ -704,13 +945,87 @@ def record_body(record):
     )
 
 
+def finding_notice(cfg, findings):
+    details = public_stop_details(cfg, {"findings": findings})
+    text = ""
+    for finding in details["findings"]:
+        text += "\nOpen finding: " + finding["severity"] + " — " + finding["criterion"] + "\n"
+        text += "\n".join("> " + line for line in finding["detail"].split("\n")) + "\n"
+    if details.get("more"):
+        text += f"\nand {details['more']} more\n"
+    return text
+
+
+def prerequisite_cause(value):
+    """Accept only the runner's fixed prerequisite diagnostics, never raw errors."""
+    if isinstance(value, str) and (value in {
+        "Configured command program unavailable or not executable.",
+        "Agent compatibility check failed.",
+        "Assignment safety preflight failed.",
+        "Runner required checks unavailable or failed.",
+    } or re.fullmatch(r"Configured (?:command|version_command|required check [1-9][0-9]{0,5}) "
+                      r"program missing or not executable", value)):
+        return value
+    return None
+
+
+def notice_body(cfg, client, entry):
+    """Render optional job context at transport time without altering the record."""
+    record = entry["record"]
+    body = entry.get("public_body", record_body(record))
+    context = entry.get("notice_context", {})
+    extra = ""
+    cause = prerequisite_cause(context.get("prerequisite_cause"))
+    if record.get("reason") == "prerequisite_failed" and cause:
+        extra += cause + "\n\n"
+        if cause == "Agent compatibility check failed.":
+            extra += ("The agent CLI's version check failed: the installed CLI may have changed, "
+                      "or its version command didn't run. Compare it with the runner's pinned `version_pattern`.\n\n")
+    if (record["kind"] == "review" and context.get("findings")
+            and not record.get("stop_details", {}).get("findings")):
+        extra += finding_notice(cfg, context["findings"])
+    if context.get("withdrawal_auto_merge_uncertain"):
+        extra += "Auto-merge may still be on. Owner: check the pull request.\n\n"
+    if context.get("delivery") and record.get("reason") and record["reason"] != "owner_withdrew":
+        from runner.integration import REASONS, smoke_notice
+
+        reason = record["reason"]
+        message = REASONS.get(reason, STOP_REASONS[reason])
+        if reason == "owner_merge_required" and record.get("pr"):
+            message += f"\nhttps://github.com/{cfg['repository']}/pull/{record['pr']}"
+            if context.get("smoke_reporting"):
+                message += "\n" + smoke_notice(client, cfg, context.get("reviewed_head", ""))
+        message += "\nReviewed head: " + context.get("reviewed_head", "unavailable")
+        extra += message + "\n\n"
+    # Budget only supplemental prose. Never truncate the record's data block.
+    available = 65535 - len(stop_notice(record.get("reason"), body))
+    if len(extra) > available:
+        marker = "\n[truncated]\n"
+        extra = extra[:max(0, available - len(marker))] + marker if available >= len(marker) else ""
+    return stop_notice(record.get("reason"), extra + body)
+
+
 def records(cfg, comments, expected_issue=None):
+    """Parse public history without transport or granting workflow authority."""
+    return ordered_records(item for item, _ in parsed_records(cfg, comments, expected_issue))
+
+
+def ordered_records(items):
+    found = {item["key"]: item for item in items}
+    return sorted(found.values(), key=lambda item: (stamp(item["timestamp"]), item["key"]))
+
+
+def restoration_record(item):
+    return (item.get("job") == "guard" and item.get("kind") == "guard"
+            and item.get("reason") == "invalid_status_change")
+
+
+def parsed_records(cfg, comments, expected_issue, *, include_restorations=False):
     trusted = {
         identity
         for identity in cfg["identity_roles"]
         if any(has_role(cfg, identity, r) for r in ("runner", "product", "workflow"))
     }
-    found = {}
     for comment in comments:
         actor = comment.get("user", {}).get("login")
         body = comment.get("body", "")
@@ -718,7 +1033,23 @@ def records(cfg, comments, expected_issue=None):
             continue
         try:
             item = json.loads(body.split(PREFIX)[1].split(SUFFIX)[0])
-            expected = public_record(
+            if not isinstance(item, dict):
+                continue
+            if restoration_record(item) and not include_restorations:
+                continue
+            if type(item["version"]) is not int or item["version"] not in SUPPORTED_RECORD_VERSIONS:
+                continue
+            if item["to"] not in STATUS_NAMES or item["from"] not in STATUS_NAMES:
+                continue
+            created = comment.get("created_at")
+            updated = comment.get("updated_at")
+            # Retain finality even if a finished record was edited later.
+            if (STATUS_NAMES[item["to"]] not in {"merged", "accepted"}
+                    and created is not None and updated is not None
+                    and stamp(updated) > stamp(created)):
+                continue
+            expected = _record(
+                STATUS_NAMES,
                 cfg,
                 item["issue"],
                 item["job"],
@@ -740,23 +1071,31 @@ def records(cfg, comments, expected_issue=None):
                 stop_save_failed=item.get("stop_save_failed", False),
                 conflict_files=item.get("conflict_files"),
                 stop_details=item.get("stop_details"),
+                exception_class=item.get("exception_class"),
+                function=item.get("function"),
+                run=item.get("run"),
             )
-            if body.split(SUFFIX, 1)[1] != record_body(expected).split(SUFFIX, 1)[1]:
-                continue
             if (
                 set(item) != set(expected) | {"from", "actor"}
                 or item["key"] != expected["key"]
                 or item["repository"] != cfg["repository"]
                 or item["actor"] != actor
-                or item["from"] not in STATES
+                or item["from"] not in STATUS_NAMES
             ):
+                continue
+            item = dict(item, to=STATUS_NAMES[item["to"]], **{"from": STATUS_NAMES[item["from"]]})
+            if item["to"] == "merged" and actor == cfg["actors"]["owner"]:
+                continue
+            if item["kind"] == "finish" and item["from"] == "merged":
                 continue
             if expected_issue is not None and item["issue"] != expected_issue:
                 continue
             if (
-                item["kind"] in {"guard", "approval"}
+                item["kind"] in {"guard", "approval", "finish"}
                 and actor != cfg["actors"]["workflow"]
             ):
+                continue
+            if item.get("run") and (actor != cfg["actors"]["workflow"] or item["pr"] is not None):
                 continue
             if item["kind"] == "review" and not has_role(cfg, actor, "runner"):
                 continue
@@ -765,7 +1104,7 @@ def records(cfg, comments, expected_issue=None):
             ):
                 continue
             special = (
-                item["kind"] in {"guard", "approval"}
+                item["kind"] in {"guard", "approval", "finish"}
                 and actor == cfg["actors"]["workflow"]
                 or item["kind"] in {"assumption", "clarification"}
                 and has_role(cfg, actor, "product")
@@ -779,15 +1118,233 @@ def records(cfg, comments, expected_issue=None):
             ):
                 continue
             stamp(item["timestamp"])
-            found[item["key"]] = item
+            yield item, comment
         except (KeyError, TypeError, ValueError):
             continue
-    return sorted(found.values(), key=lambda x: (stamp(x["timestamp"]), x["key"]))
+
+
+def metadata_time(value):
+    if isinstance(value, str):
+        try:
+            return stamp(value)
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
+class WorkflowRecords:
+    """Check GitHub's repository and attempt metadata before making a decision."""
+
+    def __init__(self, cfg, client, *, pr_client=None):
+        self.cfg = cfg
+        self.client = client
+        self.product = pr_client
+        self.state_checked = False
+        self.policy = {
+            "repository": cfg["repository"],
+            "path": cfg.get("lifecycle_workflow", LIFECYCLE_WORKFLOW),
+            "branch": cfg.get("base_branch", "main"),
+        }
+
+    def _attempt(self, run):
+        identity, attempt = run["id"], run["attempt"]
+        if not self.state_checked:
+            bind_state(self.cfg)
+            self.state_checked = True
+        path = Path(self.cfg["state_dir"]) / "workflow-attempts" / f"{identity}-{attempt}.json"
+        try:
+            saved = read(path)
+        except FileNotFoundError:
+            saved = {}
+        if saved.get("policy") == self.policy and saved.get("run") == run:
+            return saved["evidence"]
+        # The public guard has this access through its existing workflow token.
+        client = self.client
+        if client.role not in {"workflow", "product"}:
+            client = self.product if self.product is not None else product_read_client(self.cfg, client)
+        endpoint = f"/actions/runs/{identity}/attempts/{attempt}"
+        try:
+            row = client.request("GET", endpoint)
+        except Unavailable as exc:
+            response = exc.__context__
+            url = f"https://api.github.com/repos/{self.cfg['repository']}{endpoint}"
+            # An absent attempt provides no evidence. A 404 from client setup
+            # or another endpoint still makes this poll's evidence unavailable.
+            if isinstance(response, urllib.error.HTTPError) and response.code == 404 and response.url == url:
+                return None
+            raise
+        if not isinstance(row, dict):
+            raise Unavailable("Workflow attempt metadata is unavailable")
+        repository = row.get("repository")
+        valid = (type(row.get("id")) is int and row["id"] == identity
+                 and type(row.get("run_attempt")) is int and row["run_attempt"] == attempt
+                 and isinstance(repository, dict)
+                 and repository.get("full_name") == self.policy["repository"]
+                 and row.get("event") == "issues" and row.get("path") == self.policy["path"])
+        branch = row.get("head_branch")
+        valid = valid and isinstance(branch, str) and bool(branch)
+        if valid and branch != self.policy["branch"]:
+            # GitHub runs issue workflows on the repository's default branch.
+            repo = client.request("GET", "/")
+            default = repo.get("default_branch") if isinstance(repo, dict) else None
+            if not isinstance(default, str) or not default:
+                raise Unavailable("Repository default branch is unavailable")
+            valid = branch == default
+        started = metadata_time(row.get("run_started_at"))
+        completed = row.get("status") == "completed"
+        ended = metadata_time(row.get("updated_at")) if completed else None
+        evidence = None
+        if (valid and started is not None and (completed and ended is not None and ended >= started
+                or row.get("status") == "in_progress")):
+            evidence = {"start": started.isoformat(), "end": ended.isoformat() if ended else None}
+        if completed:
+            save(path, {"policy": self.policy, "run": run, "evidence": evidence})
+        return evidence
+
+    def trusted(self, item, comment, *, past_approval):
+        created = metadata_time(comment.get("created_at"))
+        if created is None:
+            return False
+        if "run" not in item:
+            return past_approval and created < stamp(WORKFLOW_RECORD_CUTOFF)
+        run = item["run"]
+        evidence = self._attempt(run)
+        return bool(evidence and created >= stamp(evidence["start"])
+                    and (evidence["end"] is None or created <= stamp(evidence["end"])))
+
+    def records(self, issue, comments, *, ignore_conflicts=False):
+        statuses = status_labels(issue)
+        past_approval = len(statuses) == 1 and STATUS_NAMES.get(statuses[0][7:]) in STATES - {"draft", "approved"}
+        accepted, bound, conflicts = [], {}, set()
+        for item, comment in parsed_records(self.cfg, comments, issue["number"], include_restorations=True):
+            if item["actor"] == self.cfg["actors"]["workflow"]:
+                # PR workflow comment bodies provide history, never PR outcomes.
+                if item["pr"] is not None or not self.trusted(item, comment, past_approval=past_approval):
+                    continue
+                if "run" in item and item["event"] is not None:
+                    identity = (item["kind"], item["event"])
+                    previous = bound.setdefault(identity, item["key"])
+                    if item["key"] != previous:
+                        if not ignore_conflicts:
+                            raise WorkflowRecordConflict(item["issue"], item["event"])
+                        conflicts.update((previous, item["key"]))
+            if not restoration_record(item):
+                accepted.append(item)
+        return ordered_records(item for item in accepted if item["key"] not in conflicts)
+
+
+def decision_records(cfg, client, issue, comments=None, *, ignore_conflicts=False,
+                     observe_pr=True, pr_numbers=(), pr_client=None):
+    """Read decision evidence using API-created comment times, not record timestamps."""
+    if comments is None:
+        comments = client.comments(issue["number"])
+    checked = WorkflowRecords(cfg, client, pr_client=pr_client).records(
+        issue, comments, ignore_conflicts=ignore_conflicts)
+    if not observe_pr:
+        return checked
+    hints = {number for number in pr_numbers if type(number) is int and number > 0}
+    hints.update(item["pr"] for item, _ in parsed_records(cfg, comments, issue["number"])
+                 if item["pr"] is not None)
+    seen = [item for item in checked if not item.get("pr") or item.get("to") != "merged"]
+    for pr in observed_prs(cfg, client, issue["number"], checked, hints, pr_client=pr_client):
+        if not pr["merged"]:
+            continue
+        if "status:needs-owner" in status_labels(issue) and not owner_merge_verified(
+            cfg, issue["number"], checked, pr,
+        ):
+            continue
+        seen.append(dict(kind="pr-observation", to="merged", pr=pr["number"],
+                         job=f"pr-{pr['number']}", actor=cfg["actors"]["workflow"],
+                         key=key(["observed-pr", pr["number"], pr["head"]["sha"]]), reviewed_head=pr["head"]["sha"],
+                         commit=pr.get("merge_commit_sha"), event=None, reason=None))
+    return seen
+
+
+def observed_prs(cfg, client, issue, evidence, numbers, *, pr_client=None):
+    if not numbers or not any(item["to"] == "dispatched" and has_role(cfg, item["actor"], "runner")
+                              for item in evidence):
+        return
+    heads = {item["commit"] for item in evidence if item["kind"] == "review"
+             and item["outcome"] == "ready_for_integration"}
+    if not heads:
+        return
+    reader = client if client.role == "workflow" else (
+        pr_client if pr_client is not None else pull_request_client(cfg, client))
+    for number in sorted(numbers):
+        pr = reader.request("GET", f"/pulls/{number}")
+        if (pr.get("number") != number or pr.get("state") not in {"open", "closed"}
+                or type(pr.get("merged")) is not bool or pr["merged"] and pr["state"] != "closed"
+                or pr.get("base", {}).get("ref") != cfg.get("base_branch", "main")
+                or (pr.get("head", {}).get("repo") or {}).get("full_name") != cfg["repository"]
+                or pr.get("head", {}).get("sha") not in heads
+                or pr.get("user", {}).get("login") not in cfg["actors"].values()
+                or issue not in {int(n) for n in re.findall(r"\bCloses\s+#([1-9]\d*)\b", pr.get("body") or "", re.I)}):
+            continue
+        yield pr
+
+
+def product_read_client(cfg, fallback):
+    """Reuse the Product credential while the decision client's transport is alive."""
+    product = getattr(fallback, "_workflow_product_read", None)
+    if product is None:
+        product = pull_request_client(cfg) or _LazyProductReads(cfg)
+        fallback._workflow_product_read = product
+    return product
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class PublicGitHub:
+    """Unauthenticated, repository-scoped upgrade reads; no credential discovery."""
+
+    def __init__(self, repository):
+        if not isinstance(repository, str) or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", repository):
+            raise ValueError("Invalid public repository")
+        self.repository = repository
+        self.opener = urllib.request.build_opener(NoRedirect)
+
+    def request(self, method, path, data=None):
+        allowed = re.fullmatch(
+            r"/(?:commits/main|commits/[0-9a-f]{40}/statuses"
+            r"(?:\?per_page=100&page=[1-9][0-9]*)?|"
+            r"compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40})", path)
+        if method != "GET" or data is not None or not allowed:
+            raise ValueError("Only public upgrade GET requests are permitted")
+        req = urllib.request.Request(
+            "https://api.github.com/repos/" + self.repository + path,
+            method="GET",
+            headers={"Accept": "application/vnd.github+json",
+                     "X-GitHub-Api-Version": "2022-11-28"},
+        )
+        try:
+            with self.opener.open(req, timeout=30) as response:
+                self.has_next_page = 'rel="next"' in response.headers.get("Link", "")
+                return json.loads(response.read())
+        except (OSError, ValueError):
+            # Includes 403 and 429: unavailable reads never refuse a candidate.
+            raise Unavailable("Public GitHub read unavailable") from None
+
+    def pages(self, path):
+        result, seen = [], set()
+        for page in range(1, 1001):
+            batch = self.request("GET", f"{path}?per_page=100&page={page}")
+            if not isinstance(batch, list):
+                raise Unavailable("Incomplete GitHub collection")
+            for item in batch:
+                if (not isinstance(item, dict) or type(item.get("id")) is not int
+                        or item["id"] in seen):
+                    raise Unavailable("Partial, duplicate or unstable GitHub collection")
+                seen.add(item["id"])
+            result.extend(batch)
+            # Do not probe an empty page at exact multiples of 100. Never follow
+            # a server-supplied URL: construct the next repository path ourselves.
+            if not self.has_next_page:
+                return result
+        raise Unavailable("GitHub collection exceeds safety bound")
 
 
 class GitHub:
@@ -798,6 +1355,7 @@ class GitHub:
             raise Unavailable("Invalid integration authentication opt-in")
         self.cfg, self.role = cfg, role
         self.integration_enabled = integration_enabled
+        self.token_options = {"integration_enabled": integration_enabled}
         self.use_app_auth = token is None and role in cfg.get("app_auth", {})
         self.token_expiry = None
         self.token = (
@@ -821,21 +1379,27 @@ class GitHub:
     def refresh_app_token(self):
         # Also works when core.py is executed in isolated mode by the guard or
         # imported by the standalone runner; no path from config is executable.
-        spec = importlib.util.spec_from_file_location(
-            "_agentic_app_tokens", Path(__file__).with_name("app_tokens.py")
-        )
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
         try:
-            self.token, self.token_expiry = module.mint(
-                self.cfg, self.role, integration_enabled=self.integration_enabled
+            self.token, self.token_expiry = app_tokens.get(
+                self.cfg, self.role, **self.token_options
             )
-        except module.AuthenticationError as error:
+        except app_tokens.AuthenticationError as error:
             raise Unavailable(str(error)) from None
         self.identity_verified = False
 
+    def invalidate_app_token(self):
+        app_tokens.invalidate(self.token)
+        if self.use_app_auth:
+            self.token_expiry = 0
+        self.identity_verified = False
+    def smoke_statuses(self, head):
+        # Ordinary job-sync clients and delivery clients share the existing
+        # isolated status-only scope; issue/delivery tokens do not gain it.
+        return app_client(self.cfg, status_only=True).pages(
+            f"/commits/{head}/statuses")
+
     def ensure_actor(self):
-        if self.token_expiry is not None and time.time() >= self.token_expiry - 60:
+        if self.token_expiry is not None and time.time() >= self.token_expiry - 300:
             self.refresh_app_token()
         if self.identity_verified:
             return
@@ -852,6 +1416,10 @@ class GitHub:
         try:
             with self.opener.open(req, timeout=30) as response:
                 actor = json.loads(response.read())["data"]["viewer"]["login"]
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                self.invalidate_app_token()
+            raise Unavailable("Cannot verify automation identity; no write made") from None
         except (OSError, ValueError, KeyError, TypeError):
             raise Unavailable(
                 "Cannot verify automation identity; no write made"
@@ -865,7 +1433,7 @@ class GitHub:
 
     def write_allowed(self, method, path):
         if method == "DELETE":
-            return bool(re.fullmatch(r"/issues/[1-9]\d*/labels/status%3A(?:draft|approved)", path))
+            return bool(re.fullmatch(r"/issues/[1-9]\d*/labels/status%3A(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+", path))
         if method == "PATCH" and re.fullmatch(r"/issues/comments/[1-9]\d*", path):
             return True
         if method == "PUT" and re.fullmatch(r"/issues/comments/[1-9]\d*/pin", path):
@@ -875,14 +1443,17 @@ class GitHub:
         ))
 
     def request(self, method, path, data=None):
-        if not path.startswith("/") or ".." in path or "#" in path or "\\" in path:
+        comparison = method == "GET" and re.fullmatch(r"/compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}", path)
+        if (not path.startswith("/") or (".." in path and not comparison)
+                or "#" in path or "\\" in path):
             raise ValueError("Invalid repository API path")
         self.ensure_actor()
         if method != "GET":
             if not self.write_allowed(method, path):
                 raise ValueError("Only repository issue/label writes are permitted")
             self.ensure_actor()
-        url = "https://api.github.com/repos/" + self.cfg["repository"] + path
+        suffix = "" if method == "GET" and path == "/" else path
+        url = "https://api.github.com/repos/" + self.cfg["repository"] + suffix
         req = urllib.request.Request(
             url,
             method=method,
@@ -898,6 +1469,10 @@ class GitHub:
             with self.opener.open(req, timeout=30) as response:
                 value = json.loads(response.read())
         except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                self.invalidate_app_token()
+            if method == "GET" and exc.code == 403:
+                raise PermissionRefused("GitHub refused a read") from None
             if method != "GET" and exc.code >= 500:
                 raise Uncertain("GitHub write outcome unknown") from None
             raise Unavailable("GitHub request rejected") from None
@@ -948,14 +1523,11 @@ class GitHub:
         return self.pages(f"/issues/{number}/events")
 
     def set_state(self, number, target):
-        issue = self.issue(number)
-        labels = [x["name"] if isinstance(x, dict) else x for x in issue["labels"]]
-        labels = [x for x in labels if not x.startswith("status:")] + [
-            "status:" + target
-        ]
-        return self.request("PUT", f"/issues/{number}/labels", {"labels": labels})
+        return set_status(self, number, target)
 
     def notify(self, number):
+        if self.cfg["actors"]["owner"].endswith("[bot]"):
+            return None
         if any(
             a["login"] == self.cfg["actors"]["owner"]
             for a in self.issue(number).get("assignees", [])
@@ -966,6 +1538,62 @@ class GitHub:
             f"/issues/{number}/assignees",
             {"assignees": [self.cfg["actors"]["owner"]]},
         )
+
+
+class _LazyProductReads:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.client = None
+
+    def resolve(self):
+        if self.client is None:
+            self.client = GitHub(self.cfg, "product")
+        return self.client
+
+    def request(self, method, path):
+        if method != "GET":
+            raise ValueError("Product read client only permits GET")
+        return self.resolve().request("GET", path)
+
+    def pages(self, path):
+        return self.resolve().pages(path)
+
+
+def pull_request_client(cfg, fallback=None):
+    """Use existing Product App access, or retain the caller's token-mode client."""
+    return _LazyProductReads(cfg) if "product" in cfg.get("app_auth", {}) else fallback
+
+
+def set_status(client, number, target, *, rejected_approval=False):
+    """Add the target, then remove only other statuses in this issue snapshot."""
+    issue = client.issue(number)
+    labels = [item["name"] if isinstance(item, dict) else item for item in issue["labels"]]
+    if rejected_approval and (issue["state"] != "open"
+                              or status_labels(issue) not in ([], ["status:draft"])):
+        return None
+    desired = "status:" + target
+    if desired not in labels:
+        added = client.request("POST", f"/issues/{number}/labels", {"labels": [desired]})
+        if rejected_approval:
+            return added, "status:draft" in labels
+    for label in labels:
+        if label.startswith("status:") and label != desired:
+            remove_status(client, number, label[len("status:"):])
+
+
+def remove_status(client, number, name):
+    """Remove one status label; transport validation still rejects unsafe paths."""
+    label = urllib.parse.quote("status:" + name, safe="")
+    return client.request("DELETE", f"/issues/{number}/labels/{label}")
+
+
+def app_client(cfg, role="runner", **token_options):
+    token, expiry = app_tokens.get(cfg, role, **token_options)
+    client = GitHub(cfg, role, token=token)
+    client.use_app_auth = True
+    client.token_options = token_options
+    client.token_expiry = expiry
+    return client
 
 
 def state_identity(cfg):
@@ -980,7 +1608,7 @@ def validate_state(cfg):
     """Check an existing ownership binding without initializing or modifying state."""
     path = Path(cfg["state_dir"]) / "identity.json"
     if path.exists() and read(path) != state_identity(cfg):
-        raise ValueError(
+        raise IntegrityError(
             "Private state belongs to another repository or actor configuration"
         )
 
@@ -991,20 +1619,22 @@ def bind_state(cfg):
     path = root / "identity.json"
     create(path, identity)
     if read(path) != identity:
-        raise ValueError(
+        raise IntegrityError(
             "Private state belongs to another repository or actor configuration"
         )
 
 
-def queue(cfg, record, *, role="runner", public_body=None):
+def queue(cfg, record, *, role="runner", public_body=None, notice_context=None):
     bind_state(cfg)
     if record["repository"] != cfg["repository"]:
-        raise ValueError("Wrong outbox repository")
+        raise IntegrityError("Wrong outbox repository")
     folder = private(Path(cfg["state_dir"]) / "outbox")
     path = folder / (record["key"] + ".json")
     entry = dict(record=record, role=role, status="pending", comment_attempted=False)
     if public_body is not None:
         entry["public_body"] = public_body
+    if notice_context is not None:
+        entry["notice_context"] = notice_context
     create(path, entry)
     return path
 
@@ -1030,10 +1660,11 @@ def owner_merge_verified(cfg, issue, evidence, pr):
     )
 
 
-def finished_issue(issue, evidence=()):
-    """Job recovery must not reopen closed or completed stories."""
-    return (issue["state"] == "closed" or state(issue) in {"merged", "accepted"}
-            or bool(evidence and evidence[-1]["to"] in {"merged", "accepted"}))
+def can_start(issue, records=()):
+    """One admission rule for dispatch, continuation, recovery and publication."""
+    return not (issue["state"] == "closed" or state(issue) in {"merged", "accepted"}
+                or any(record["to"] == "merged" for record in records)
+                or bool(records and records[-1]["to"] == "accepted"))
 
 
 def rejection_body(record):
@@ -1086,7 +1717,7 @@ def reject_transition(cfg, client, path, entry):
     raise TransitionRejected(message)
 
 
-def flush(cfg, client):
+def flush(cfg, client, *, pr_client=None):
     bind_state(cfg)
     folder = private(Path(cfg["state_dir"]) / "outbox")
     with lock(Path(cfg["state_dir"]) / "outbox.lock") as acquired:
@@ -1119,35 +1750,60 @@ def flush(cfg, client):
                 save(path, entry)
                 continue
             if record["repository"] != cfg["repository"]:
-                raise ValueError("Wrong outbox repository")
+                raise IntegrityError("Wrong outbox repository")
             rejecting = (entry["status"] == "conflict"
                          and entry.get("error") == "transition_not_allowed")
+            resolving_pr_client = False
             try:
                 remote_issue = client.issue(record["issue"])
                 # Verified owner-merge backfill is informational, not job recovery.
                 backfill = (record["to"] == "merged" and record["pr"] is not None
                             and record["job"] == f"pr-{record['pr']}")
                 job_record = expected_role == "runner" and not backfill
-                if job_record and finished_issue(remote_issue):
+                if job_record and not can_start(remote_issue):
                     entry.update(status="superseded", error="finished_issue")
                     save(path, entry)
                     continue
-                remote = records(cfg, client.comments(record["issue"]), record["issue"])
-                if job_record and finished_issue(remote_issue, remote):
+                comments = client.comments(record["issue"])
+                remote = decision_records(cfg, client, remote_issue, comments, observe_pr=job_record,
+                                          pr_client=pr_client,
+                                          ignore_conflicts=record["reason"] == "workflow_record_conflict")
+                if job_record and not can_start(remote_issue, remote):
                     entry.update(status="superseded", error="finished_issue")
+                    save(path, entry)
+                    continue
+                if (job_record and record.get("reason") != "owner_withdrew"
+                        and record.get("event") is not None
+                        and withdrawal(cfg, client, remote_issue, record["event"])):
+                    entry.update(status="superseded", error="owner_withdrew")
                     save(path, entry)
                     continue
                 if rejecting:
                     if not confirm_rejection(cfg, client, path, entry):
                         blocked_issues.add(record["issue"])
                     continue
-                match = next((r for r in remote if r["key"] == record["key"]), None)
+                matching = records(cfg, comments, record["issue"]) if record["pr"] is not None else remote
+                match = next((r for r in matching if r["key"] == record["key"]), None)
                 if match:
                     entry.update(record=match, status="synced")
                 else:
                     remote_issue = client.issue(record["issue"])
-                    if job_record and finished_issue(remote_issue, remote):
+                    if job_record and not can_start(remote_issue, remote):
                         entry.update(status="superseded", error="finished_issue")
+                        save(path, entry)
+                        continue
+                    if (job_record and record.get("reason") != "owner_withdrew"
+                            and record.get("event") is not None
+                            and withdrawal(cfg, client, remote_issue, record["event"])):
+                        entry.update(status="superseded", error="owner_withdrew")
+                        save(path, entry)
+                        continue
+                    story_stop = (record["job"] == "approval-rejected"
+                                  and record["reason"] in STORY_APPROVAL_STOPS)
+                    if story_stop and (remote_issue["state"] != "open"
+                                       or status_labels(remote_issue) != ["status:needs-owner"]):
+                        # A rejection notice can only confirm an applied stop.
+                        entry.update(status="superseded", error="rejected_approval_state_changed")
                         save(path, entry)
                         continue
                     current = state(remote_issue)
@@ -1162,6 +1818,12 @@ def flush(cfg, client):
                     canonical, latest = canonical_state(
                         cfg, client.events(record["issue"])
                     )
+                    if (story_stop and latest is not None and int(latest["id"]) > record["event"]
+                            and (canonical != "needs-owner"
+                                 or latest.get("actor", {}).get("login") != cfg["actors"]["workflow"])):
+                        entry.update(status="superseded", error="rejected_approval_state_changed")
+                        save(path, entry)
+                        continue
                     newer_approval = (
                         current == canonical == "approved"
                         and latest is not None
@@ -1201,6 +1863,18 @@ def flush(cfg, client):
                         save(path, entry)
                         blocked_issues.add(record["issue"])
                         continue
+                    if record["to"] == "merged" and record["actor"] == cfg["actors"]["owner"]:
+                        reject_transition(cfg, client, path, entry)
+                    finishing = record["kind"] == "finish"
+                    if finishing:
+                        finish = owner_finish_event(cfg, client.events(record["issue"]))
+                        valid = records(cfg, [{"user": {"login": record["actor"]},
+                                               "body": record_body(record)}], record["issue"])
+                        if (expected_role != "workflow" or not valid or finish is None
+                                or finish[0] != record["from"]
+                                or int(finish[1]["id"]) != record["event"]
+                                or any(r["to"] == "merged" for r in remote)):
+                            reject_transition(cfg, client, path, entry)
                     attesting = (
                         record["kind"] == "approval"
                         and record["actor"] == cfg["actors"]["workflow"]
@@ -1217,12 +1891,20 @@ def flush(cfg, client):
                         and record["to"]
                         == canonical_state(cfg, client.events(record["issue"]))[0]
                     )
-                    if not (restoring or attesting or assumption) and not permitted(
+                    if not (restoring or attesting or assumption or finishing) and not permitted(
                         cfg, record["from"], record["to"], record["actor"]
                     ):
                         reject_transition(cfg, client, path, entry)
-                    if record["from"] == "needs-owner" and record["to"] == "merged":
-                        pr = client.request("GET", f"/pulls/{record['pr']}") if record["pr"] else None
+                    if (not finishing and record["from"] == "needs-owner"
+                            and record["to"] == "merged"):
+                        reader = client if expected_role == "workflow" else (
+                            pr_client if pr_client is not None else pull_request_client(cfg, client))
+                        resolve = getattr(reader, "resolve", None)
+                        if record["pr"] and resolve is not None:
+                            resolving_pr_client = True
+                            reader = resolve()
+                            resolving_pr_client = False
+                        pr = reader.request("GET", f"/pulls/{record['pr']}") if record["pr"] else None
                         if (expected_role not in {"workflow", "runner"} or pr is None
                                 or not owner_merge_verified(cfg, record["issue"], remote, pr)
                                 or record["commit"] != pr.get("merge_commit_sha")):
@@ -1230,12 +1912,6 @@ def flush(cfg, client):
                     # Label replacement is idempotent; append-only comments are not.
                     if current != record["to"]:
                         client.set_state(record["issue"], record["to"])
-                    if record["to"] in {"blocked", "needs-owner", "needs-primary"} and not entry.get(
-                        "notified"
-                    ):
-                        client.notify(record["issue"])
-                        entry["notified"] = True
-                        save(path, entry)
                     if cfg.get("uncertain_workflow_resume"):
                         entry["comment_attempted"] = True
                     if entry["comment_attempted"]:
@@ -1253,28 +1929,44 @@ def flush(cfg, client):
                         client.request(
                             "POST",
                             f"/issues/{record['issue']}/comments",
-                            {"body": entry.get("public_body", record_body(record))},
+                            {"body": notice_body(cfg, client, entry)},
                         )
                     except Unavailable as exc:
                         if not isinstance(exc, Uncertain):
                             entry["comment_attempted"] = False
                         raise
                     entry["status"] = "synced"
+                # The explanatory record is durable before optional notification.
+                save(path, entry)
                 if record["to"] in {"blocked", "needs-owner", "needs-primary"} and not entry.get(
                     "notified"
-                ):
-                    client.notify(record["issue"])
-                    entry["notified"] = True
+                ) and not entry.get("notification_attempted"):
+                    # Persist before calling: even an ambiguous failure is never retried.
+                    entry["notification_attempted"] = True
+                    save(path, entry)
+                    try:
+                        client.notify(record["issue"])
+                        entry["notified"] = True
+                    except Unavailable:
+                        entry["notification_error"] = "owner_notification_failed"
                 save(path, entry)
             except TransitionRejected as exc:
                 rejections.append(str(exc))
                 blocked_issues.add(record["issue"])
-            except Unavailable:
+            except WorkflowRecordConflict as exc:
+                if expected_role == "workflow":
+                    raise
+                entry.update(status="unsynced", error="workflow_record_conflict")
+                save(path, entry)
+                queue_workflow_conflict(cfg, client, remote_issue, exc.event)
+            except Unavailable as exc:
                 if rejecting:
                     blocked_issues.add(record["issue"])
                     continue
                 entry["status"] = "unsynced"
                 save(path, entry)
+                if resolving_pr_client or getattr(pr_client, "setup_error", None) is exc:
+                    raise
                 if rejections:
                     raise TransitionRejected("; ".join(rejections)) from None
                 return
@@ -1282,23 +1974,55 @@ def flush(cfg, client):
             raise TransitionRejected("; ".join(rejections))
 
 
-def latest_event(cfg, events, target, role):
-    status_events = [
-        e
-        for e in events
-        if e.get("event") in {"labeled", "unlabeled"}
-        and e.get("label", {}).get("name", "").startswith("status:")
-    ]
-    labeled = [e for e in status_events if e["event"] == "labeled"]
-    if not labeled:
-        return None
-    newest = max(labeled, key=lambda e: int(e["id"]))
-    if (
-        newest["label"]["name"] == "status:" + target
-        and newest.get("actor", {}).get("login") == cfg["actors"][role]
+def queue_workflow_conflict(cfg, client, issue, event):
+    """Queue one fixed stop per conflicting event, preserving final or withdrawn stories."""
+    role = client.role
+    current = state(issue)
+    if current == "draft" or not can_start(issue) or not permitted(
+        cfg, current, "blocked", cfg["actors"][role],
     ):
-        return newest
+        return
+    record = public_record(cfg, issue["number"], "workflow-conflict", 0, "blocked", event=event,
+                           reason="workflow_record_conflict",
+                           run=cfg.get("_issues_workflow_run") if role == "workflow" else None)
+    queue(cfg, record, role=role)
+
+
+def owner_draft_event(cfg, events):
+    """Only the configured owner's newest labeled status event can withdraw."""
+    event = max((e for e in events if e.get("event") == "labeled"
+                 and e.get("actor", {}).get("login") == cfg["actors"]["owner"]
+                 and e.get("label", {}).get("name", "").startswith("status:")),
+                key=lambda e: int(e["id"]), default=None)
+    return event if event and event["label"]["name"] == "status:draft" else None
+
+
+def withdrawal(cfg, client, issue, approval_event, *, events=None):
+    labels = {x["name"] if isinstance(x, dict) else x for x in issue.get("labels", [])}
+    if "status:draft" not in labels or issue.get("state") == "closed":
+        return None
+    events = client.events(issue["number"]) if events is None else events
+    event = owner_draft_event(cfg, events)
+    if (event and int(event["id"]) > approval_event
+            and canonical_state(cfg, [e for e in events
+                                      if int(e["id"]) <= int(event["id"])]) == ("draft", event)):
+        return event
     return None
+
+
+def withdrawal_record(cfg, number, job, event, *, head=None, continuation=False):
+    record = public_record(cfg, number, job, 0, "draft", commit=head, event=event,
+                           reason="owner_withdrew", continuation=continuation)
+    record.update(actor=cfg["actors"]["runner"], **{"from": "draft"})
+    return record
+
+
+def job_withdrawal_record(cfg, job):
+    binding = job["assignment"]["lifecycle"]
+    kept = bool(job.get("head_commit") and job.get("continuation")
+                and not job.get("stop_save_failed") and job["status"] != "failed")
+    return withdrawal_record(cfg, binding["issue"], job["id"], binding["event"],
+                             head=job.get("head_commit"), continuation=kept)
 
 
 def job_records(cfg, job):
@@ -1307,9 +2031,12 @@ def job_records(cfg, job):
         return []
     number, event = binding["issue"], binding["event"]
     status = job["status"]
+    if status == "waiting_system" or job.get("retry_local_end") or job.get("retry_phase_running"):
+        return []
     mapping = {
         "queued": "dispatched",
         "running_worker": "in-progress",
+        "running_readiness": "in-progress",
         "running_reviewer": "in-review",
         "changes_requested": "changes-requested",
         "needs_primary_review": "needs-primary",
@@ -1330,8 +2057,8 @@ def job_records(cfg, job):
     head = job.get("head_commit")
     if (
         status == "running_worker"
-        and committed
-        and committed[-1]["round"] == job["round"]
+        and (job["round"] in job.get("evidence_rounds", [])
+             or committed and committed[-1]["round"] == job["round"])
     ):
         target = "committed"
     review = job.get("review", {})
@@ -1388,8 +2115,17 @@ def job_records(cfg, job):
             else:
                 reason = "question_withheld"
         details = {}
+        if job.get("readiness_stopped") and reason == "readiness_question":
+            supplied = "\n".join(job["readiness"]["questions"])
+            if safe_question(cfg, supplied):
+                question, reason = supplied, "readiness_question"
+            else:
+                question, reason = None, "question_withheld"
         if worker.get("status") == "blocked" and isinstance(worker.get("summary"), str):
             details["summary"] = worker["summary"]
+        if job.get("readiness_sessions"):
+            details["summary"] = ("Readiness cost: one extra agent session for this approval."
+                                  + ("\n" + details["summary"] if details.get("summary") else ""))
         if review.get("findings"):
             details["findings"] = review["findings"]
         if job.get("commit_refusals"):
@@ -1400,7 +2136,8 @@ def job_records(cfg, job):
         failed = [r for r in results if r.get("status") == "failed"]
         count = sum(r.get("reported_counts", {}).get("failed", 0)
                     for r in failed if isinstance(r.get("reported_counts"), dict))
-        if count:
+        # A blocked worker stops before verification, so the last run may be from a prior round.
+        if count and failures is None:
             names = [n for r in failed for n in (r.get("failed_tests") or {}).get("names", [])]
             failures = safe_failures({"count": count, "names": names})
     return [
@@ -1426,13 +2163,39 @@ def job_records(cfg, job):
     ]
 
 
-def sync_job(config_path, job, client=None):
+def sync_job(config_path, job, client=None, *, pr_client=None):
     cfg = load_config(config_path)
-    for record in job_records(cfg, job):
-        queue(cfg, record)
+    client = client or GitHub(cfg)
+    binding = job["assignment"].get("lifecycle")
+    withdrawn = (binding and withdrawal(cfg, client, client.issue(binding["issue"]), binding["event"]))
+    if withdrawn:
+        job["owner_withdrew"] = True
+    local = job_records(cfg, job)
+    if withdrawn or job.get("owner_withdrew"):
+        # Progress remains local; stops use one stable record identity even if
+        # a phase failure races the withdrawal or preservation recovers later.
+        local = ([] if job["status"] in {"queued", "running_worker", "running_readiness",
+                                        "running_reviewer", "changes_requested", "ready_for_integration"}
+                 else [job_withdrawal_record(cfg, job)])
+    for record in local:
+        context = {}
+        if record.get("reason") == "prerequisite_failed":
+            cause = prerequisite_cause(job.get("blocked_reason", {}).get("reason"))
+            if cause:
+                context["prerequisite_cause"] = cause
+        if record["kind"] == "review" and job.get("review", {}).get("findings"):
+            context["findings"] = job["review"]["findings"]
+        if record.get("reason") == "owner_withdrew":
+            context["withdrawal_auto_merge_uncertain"] = bool(
+                job.get("withdrawal_auto_merge_uncertain")
+                or job.get("integration", {}).get("reason") == "auto_merge_disable_uncertain")
+        elif job.get("integration", {}).get("reason"):
+            context.update(delivery=True, reviewed_head=job.get("reviewed_head", "unavailable"),
+                           smoke_reporting=job["integration"].get("smoke_reporting", False))
+        queue(cfg, record, notice_context=context)
     try:
-        flush(cfg, client or GitHub(cfg))
-        if any(
+        flush(cfg, client, pr_client=pr_client)
+        if not job.get("owner_withdrew") and any(
             f["severity"] in cfg["pushback"]["minor"]
             for r in job.get("review_history", [])
             for f in r["result"]["findings"]
@@ -1489,18 +2252,48 @@ def canonical_state(cfg, events):
     """Only authenticated label-event actors can advance the canonical state."""
     current = "draft"
     latest = None
+    withdrawn = False
     for event in sorted(events, key=lambda e: int(e["id"])):
         if event.get("event") != "labeled":
             continue
         name = event.get("label", {}).get("name", "")
         if not name.startswith("status:"):
             continue
-        target = name[7:]
-        if target in STATES and permitted(
-            cfg, current, target, event.get("actor", {}).get("login")
-        ):
+        actor = event.get("actor", {}).get("login")
+        # An admitted runner write may finish after an owner withdrawal.
+        # Workflow PR-close transitions remain effective until re-approval.
+        if withdrawn and actor == cfg["actors"]["runner"]:
+            continue
+        target = STATUS_NAMES.get(name[7:])
+        if target is not None and permitted(cfg, current, target, actor):
             current, latest = target, event
+            if actor == cfg["actors"]["owner"]:
+                withdrawn = target == "draft"
     return current, latest
+
+
+_STORY_HIDDEN = re.compile(
+    r"(?P<comment><!--)"
+    r"|(?P<reference>^[ \t]*(?:>[ \t]*|(?:[-+*]|[0-9]+[.)])[ \t]+)*"
+    r"\[(?:\\.|[^\[\]\\])+\]:)"
+    "|(?P<character>[\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]"
+    "|[\u00ad\u061c\u200b-\u200f\u2060-\u2064\ufeff"
+    "\ufe00-\ufe0f\U000e0100-\U000e01ef]{2})"
+)
+
+
+def story_hidden_content(body):
+    """Describe the first literal hidden construct or character and its line."""
+    for number, line in enumerate(body.splitlines(), 1):
+        if match := _STORY_HIDDEN.search(line):
+            if match.lastgroup == "character":
+                construct = f"U+{ord(match[0][0]):04X}"
+            elif match.lastgroup == "comment":
+                construct = "HTML comment"
+            else:
+                construct = "link reference definition"
+            return f"{construct} on line {number}"
+    return None
 
 
 def attest_approval(cfg, client, event):
@@ -1521,10 +2314,30 @@ def _attest_approval(cfg, client, event):
     events = []
     latest = None
 
+    def instant(value):
+        if not isinstance(value, str):
+            return None
+        try:
+            return stamp(value).astimezone(dt.timezone.utc)
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+    snapshot_time = instant(issue.get("updated_at"))
+
+    def matches(value):
+        parsed = instant(value)
+        return parsed is not None and snapshot_time is not None and parsed == snapshot_time
+
     def ignore_snapshot():
         # This is not a rejection of the current label event. In particular do
         # not emit a rejection marker that guard_issue could apply to it.
         marker = "<!-- agentic-approval-snapshot-ignored:" + key(event) + " -->"
+        diagnostic = ""
+        latest_time = instant(latest.get("created_at")) if latest is not None else None
+        if snapshot_time is not None and latest_time is not None and snapshot_time != latest_time:
+            gap = abs(snapshot_time - latest_time)
+            seconds = gap.days * 86400 + gap.seconds + bool(gap.microseconds)
+            diagnostic = f"Snapshot time differs from the latest approval event by {seconds} seconds.\n"
         try:
             comments = client.comments(issue["number"])
         except Unavailable:
@@ -1536,15 +2349,11 @@ def _attest_approval(cfg, client, event):
                 "It could not be bound to the current approval, so the guard preserved "
                 "the current label and any existing approval proof. Owner: if this story "
                 "is still waiting for approval, remove and re-add status:approved to "
-                "re-approve the current story.\n" + marker
+                "re-approve the current story.\n" + diagnostic + marker
             )})
         raise Unavailable("Approval snapshot is stale or ambiguous; current approval preserved")
 
-    def statuses(snapshot):
-        names = [x["name"] if isinstance(x, dict) else x for x in snapshot["labels"]]
-        return sorted(x for x in names if x.startswith("status:"))
-
-    def reject_labels(message="Approval needs valid status labels and an owner label event"):
+    def reject_labels(message="Approval needs valid status labels and an owner label event", reason=None):
         # Preserve a proven current event, never a historical approval cycle.
         # Without history, even an identical story and timestamp cannot prove
         # this is a replay: a new approval may share both in the same second.
@@ -1555,7 +2364,7 @@ def _attest_approval(cfg, client, event):
             # Missing proof is not permission to leave an unusable approval
             # label behind. Reads can fail while removal and explanation work.
             comments = []
-        proofs = [r for r in records(cfg, comments, issue["number"]) if r["kind"] == "approval"]
+        proofs = [r for r in decision_records(cfg, client, issue, comments, observe_pr=False) if r["kind"] == "approval"]
         if latest is not None and any(r["event"] >= int(latest["id"]) for r in proofs):
             ignore_snapshot()
         if events:
@@ -1571,11 +2380,13 @@ def _attest_approval(cfg, client, event):
         # Remove only the approval we cannot honour, preserving all other labels.
         removal_error = None
         try:
-            client.request("DELETE", f"/issues/{issue['number']}/labels/status%3Aapproved")
+            remove_status(client, issue["number"], "approved")
         except Unavailable as exc:
             removal_error = exc
         rejected = int(latest["id"]) if latest is not None else 0
         marker = f"<!-- agentic-approval-rejected:{rejected}:" + key(issue) + " -->"
+        if reason:
+            marker += f"\n<!-- agentic-story-rejected:{rejected}:{reason} -->"
         try:
             comments = client.comments(issue["number"])
         except Unavailable:
@@ -1586,19 +2397,20 @@ def _attest_approval(cfg, client, event):
                    "Owner: remove that label yourself before retrying. ")
         if not any(marker in c.get("body", "") and c.get("user", {}).get("login")
                    == cfg["actors"]["workflow"] for c in comments):
+            explanation = message + " " + removal if reason else (
+                "Approval could not be attested: the owner event, status labels or "
+                "approved story snapshot were unavailable or ambiguous. " + removal
+                + "Only the configured owner can approve. "
+                "To retry, resolve conflicting status labels; status:draft may stay. "
+                "Then, as the owner, remove status:approved if present and add it again. "
+                "The guard replaces draft. The transition must still be allowed "
+                "from the last permitted status in the issue history."
+            )
             try:
                 client.request(
                     "POST",
                     f"/issues/{issue['number']}/comments",
-                    {"body": (
-                        "Approval could not be attested: the owner event, status labels or "
-                        "approved story snapshot were unavailable or ambiguous. " + removal
-                        + "Only the configured owner can approve. "
-                        "To retry, resolve conflicting status labels; status:draft may stay. "
-                        "Then, as the owner, remove status:approved if present and add it again. "
-                        "The guard replaces draft. The transition must still be allowed "
-                        "from the last permitted status in the issue history.\n" + marker
-                    )},
+                    {"body": explanation.rstrip() + "\n" + marker},
                 )
             except Unavailable:
                 if removal_error is not None:
@@ -1606,6 +2418,9 @@ def _attest_approval(cfg, client, event):
                 raise
         if removal_error is not None:
             raise removal_error
+        if reason:
+            # A workflow token's label removal does not start another guard run.
+            guard_issue(cfg, client, issue["number"], rejected_approval=rejected)
         raise Unavailable(message)
 
     owner = event.get("sender", {}).get("login") == cfg["actors"]["owner"]
@@ -1614,14 +2429,14 @@ def _attest_approval(cfg, client, event):
         events = client.events(issue["number"])
         canonical, latest = canonical_state(cfg, events)
         live = client.issue(issue["number"])
-        snapshots = [statuses(issue), statuses(live)]
+        snapshots = [status_labels(issue), status_labels(live)]
     except Unavailable:
         reject_labels("Approval evidence unavailable; re-approve")
     timestamp_matches = [e for e in events
                          if e.get("event") == "labeled"
                          and e.get("label", {}).get("name") == "status:approved"
-                         and e.get("created_at") == issue.get("updated_at")]
-    if latest is not None and latest.get("created_at") != issue.get("updated_at"):
+                         and matches(e.get("created_at"))]
+    if latest is not None and not matches(latest.get("created_at")):
         ignore_snapshot()
     # IDs identify cycles, but the webhook has no label-event ID. When multiple
     # cycles share a timestamp, its body must also agree with the live snapshot;
@@ -1640,8 +2455,9 @@ def _attest_approval(cfg, client, event):
     boundary = 0
     current = "draft"
     for item in sorted(events, key=lambda e: int(e["id"])):
-        target = item.get("label", {}).get("name", "")[7:]
-        if item.get("event") == "labeled" and target in STATES and permitted(
+        name = item.get("label", {}).get("name", "")
+        target = STATUS_NAMES.get(name[7:]) if name.startswith("status:") else None
+        if item.get("event") == "labeled" and target is not None and permitted(
                 cfg, current, target, item.get("actor", {}).get("login")):
             current = target
             if target != "approved":
@@ -1657,17 +2473,23 @@ def _attest_approval(cfg, client, event):
         if e.get("event") == "labeled"
         and e.get("label", {}).get("name") == "status:approved"
         and e.get("actor", {}).get("login") == cfg["actors"]["owner"]
-        and e.get("created_at") == issue.get("updated_at")
+        and matches(e.get("created_at"))
         and int(e["id"]) > boundary
     ]
     if len(candidates) != 1 or latest != candidates[0] or canonical != "approved":
         reject_labels("Approval event snapshot is unavailable or ambiguous; re-approve")
-    scope = hashlib.sha256((issue.get("body") or "").encode()).hexdigest()
+    if (issue.get("user") or {}).get("login") not in {cfg["actors"]["owner"], cfg["actors"]["product"]}:
+        reject_labels(STOP_REASONS["story_author_untrusted"], "story_author_untrusted")
+    body = issue.get("body") or ""
+    hidden = story_hidden_content(body)
+    if hidden:
+        reject_labels(hidden + ". " + STOP_REASONS["story_hidden_content"], "story_hidden_content")
+    scope = hashlib.sha256(body.encode()).hexdigest()
     try:
         comments = client.comments(issue["number"])
     except Unavailable:
         reject_labels("Approval proof unavailable; re-approve")
-    proofs = [r for r in records(cfg, comments, issue["number"])
+    proofs = [r for r in decision_records(cfg, client, issue, comments, observe_pr=False)
               if r["kind"] == "approval" and r["event"] == int(latest["id"])]
     # Include uncertain/pending publications: a lost response must never allow
     # a second body to be queued for the same event under a different key.
@@ -1689,12 +2511,12 @@ def _attest_approval(cfg, client, event):
         if snapshots[1] == pair:
             # Remove only draft; never overwrite a concurrent status or other label.
             try:
-                client.request("DELETE", f"/issues/{issue['number']}/labels/status%3Adraft")
+                remove_status(client, issue["number"], "draft")
             except Unavailable:
                 reject_labels("Approval label cleanup failed; re-approve")
-        if statuses(client.issue(issue["number"])) != ["status:approved"]:
+        if status_labels(client.issue(issue["number"])) != ["status:approved"]:
             reject_labels()
-    record = public_record(
+    record = workflow_record(
         cfg,
         issue["number"],
         "approval",
@@ -1709,15 +2531,139 @@ def _attest_approval(cfg, client, event):
     flush(cfg, client)
     if read(path)["status"] != "synced" and not any(
             r["key"] == record["key"]
-            for r in records(cfg, client.comments(issue["number"]), issue["number"])):
+            for r in decision_records(cfg, client, issue, observe_pr=False)):
         reject_labels("Approval publication could not be confirmed; re-approve")
 
 
-def guard_issue(cfg, client, number):
-    events = client.events(number)
-    canonical, event = canonical_state(cfg, events)
+def owner_finish_event(cfg, events):
+    """Return the first permitted merge only when its label actor is the owner."""
+    current = "draft"
+    for event in sorted(events, key=lambda e: int(e["id"])):
+        if event.get("event") != "labeled":
+            continue
+        name = event.get("label", {}).get("name", "")
+        target = STATUS_NAMES.get(name[7:]) if name.startswith("status:") else None
+        actor = event.get("actor", {}).get("login")
+        if target is not None and permitted(cfg, current, target, actor):
+            if target == "merged":
+                return (current, event) if actor == cfg["actors"]["owner"] else None
+            current = target
+    return None
+
+
+def finish_by_owner(cfg, client, number, events):
+    finish = owner_finish_event(cfg, events)
+    if finish is None:
+        return False
+    bind_state(cfg)
+    with lock(Path(cfg["state_dir"]) / f"finish-{number}.lock") as acquired:
+        if not acquired:
+            return True
+        return _finish_by_owner(cfg, client, number, finish)
+
+
+def _finish_by_owner(cfg, client, number, finish):
     issue = client.issue(number)
     if is_report(cfg, issue):
+        return False
+    source, event = finish
+    evidence = decision_records(cfg, client, issue)
+    proof = next((r for r in evidence if r["kind"] == "finish"
+                  and r["event"] == int(event["id"])), None)
+    if proof is None and any(r["to"] == "merged" for r in evidence):
+        return False
+    # Replace conflicting labels before the outbox reads the current state.
+    issue = client.issue(number)
+    labels = [x["name"] if isinstance(x, dict) else x for x in issue["labels"]]
+    if [name for name in labels if name.startswith("status:")] != ["status:merged"]:
+        client.set_state(number, "merged")
+    if proof is None:
+        record = workflow_record(cfg, number, "owner-finish", 0, "merged",
+                               kind="finish", event=int(event["id"]),
+                               reason="finished_by_owner")
+        record.update({"from": source, "actor": cfg["actors"]["workflow"]})
+        queue(cfg, record, role="workflow")
+        flush(cfg, client)
+    # A successful POST alone is insufficient: confirm trusted issue evidence.
+    if any(r["kind"] == "finish" and r["event"] == int(event["id"])
+           for r in decision_records(cfg, client, client.issue(number))):
+        if client.issue(number)["state"] == "open":
+            client.request("PATCH", f"/issues/{number}", {"state": "closed"})
+    return True
+
+
+def restoration_noticed(cfg, comments, number, event, target, *, verifier=None):
+    """Recognize only an unedited workflow notice's exact raw restoration block.
+
+    Restoration records intentionally remain outside records(), including older
+    parseable shapes. Opening prose conveys no authority.
+    """
+    for comment in comments:
+        body = comment.get("body", "")
+        if (comment.get("user", {}).get("login") != cfg["actors"]["workflow"]
+                or body.count(PREFIX) != 1 or body.count(SUFFIX) != 1):
+            continue
+        try:
+            if (not isinstance(comment.get("updated_at"), str)
+                    or not isinstance(comment.get("created_at"), str)
+                    or stamp(comment["updated_at"]) != stamp(comment["created_at"])):
+                continue
+            item = json.loads(body.split(PREFIX)[1].split(SUFFIX)[0])
+            if not isinstance(item, dict):
+                continue
+            if (item.get("job") == "guard" and item.get("kind") == "guard"
+                    and item.get("reason") == "invalid_status_change"
+                    and item.get("repository") == cfg["repository"]
+                    and type(item.get("issue")) is int and item["issue"] == number
+                    and type(item.get("event")) is int and item["event"] == int(event["id"])
+                    and item.get("to") == target):
+                run = item.get("run")
+                if "run" in item and (not isinstance(run, dict) or set(run) != {"id", "attempt"}
+                                        or any(type(v) is not int or v < 1 for v in run.values())):
+                    continue
+                if verifier is None or verifier.trusted(item, comment, past_approval=target not in {"draft", "approved"}):
+                    return True
+        except (KeyError, TypeError, ValueError):
+            continue
+    return False
+
+
+def label_rejected_story(cfg, client, number, rejected):
+    """Publish a stop only after the rejected approval label has gone."""
+    # Additive POST and a targeted draft cleanup cannot delete a new approval.
+    applied = set_status(client, number, "needs-owner", rejected_approval=True)
+    if applied is None:
+        return False
+    labels, had_draft = applied
+    observed = status_labels({"labels": labels})
+    if had_draft and observed == ["status:draft", "status:needs-owner"]:
+        labels = remove_status(client, number, "draft")
+        observed = status_labels({"labels": labels})
+    if observed == ["status:needs-owner"]:
+        return True
+    if "status:needs-owner" in observed:
+        stop_event = max((e for e in client.events(number)
+                          if e.get("label", {}).get("name") == "status:needs-owner"),
+                         key=lambda e: int(e["id"]), default=None)
+        if (stop_event and int(stop_event["id"]) > rejected and stop_event["event"] == "labeled"
+                and stop_event.get("actor", {}).get("login") == cfg["actors"]["workflow"]):
+            remove_status(client, number, "needs-owner")
+    return False
+
+
+def guard_issue(cfg, client, number, *, rejected_approval=None):
+    events = client.events(number)
+    issue = client.issue(number)
+    if is_support_issue(issue, events):
+        return False
+    canonical, event = canonical_state(cfg, events)
+    if rejected_approval is not None and (
+        canonical != "approved" or event is None or int(event["id"]) != rejected_approval
+    ):
+        return False
+    if is_report(cfg, issue):
+        return False
+    if finish_by_owner(cfg, client, number, events):
         return False
     labels = {x["name"] if isinstance(x, dict) else x for x in issue.get("labels", [])}
     statuses = {label for label in labels if label.startswith("status:")}
@@ -1729,7 +2675,7 @@ def guard_issue(cfg, client, number):
     # never cause the ordinary guard to put the unhonoured approval back.
     comments = client.comments(number) if canonical == "approved" else []
     proven = any(r["kind"] == "approval" and r["event"] == int(event["id"])
-                 for r in records(cfg, comments, number)) if event else False
+                 for r in decision_records(cfg, client, issue, comments, observe_pr=False)) if event else False
     if canonical == "approved" and event is not None and not proven and any(
             c.get("user", {}).get("login") == cfg["actors"]["workflow"]
             and (f"<!-- agentic-approval-rejected:{event['id']}:" in c.get("body", "")
@@ -1738,20 +2684,32 @@ def guard_issue(cfg, client, number):
             for c in comments):
         if not permitted(cfg, canonical, "needs-owner", cfg["actors"]["workflow"]):
             return False
-        client.set_state(number, "needs-owner")
-        record = public_record(cfg, number, "approval-rejected", 0, "needs-owner",
-                               event=int(event["id"]), reason="approval_not_attested")
+        reason = next((code for c in comments for code in STORY_APPROVAL_STOPS
+                       if c.get("user", {}).get("login") == cfg["actors"]["workflow"]
+                       and f"<!-- agentic-story-rejected:{event['id']}:{code} -->" in c.get("body", "")),
+                      "approval_not_attested")
+        if reason in STORY_APPROVAL_STOPS:
+            if not label_rejected_story(cfg, client, number, int(event["id"])):
+                return False
+        elif rejected_approval is not None:
+            return False
+        else:
+            client.set_state(number, "needs-owner")
+        record = workflow_record(cfg, number, "approval-rejected", 0, "needs-owner",
+                               event=int(event["id"]), reason=reason)
         record.update({"from": canonical, "actor": cfg["actors"]["workflow"]})
         queue(cfg, record, role="workflow")
         flush(cfg, client)
         return True
+    if rejected_approval is not None:
+        return False
     # Reconcile labels from current history, but only the authenticated owner
     # approval webhook can bind the approved body. A live body can have changed
     # within the event's timestamp second; never manufacture a snapshot here.
     # Remove draft alone so the pending webhook still sees the same approval
     # event, rather than emitting a replacement approved label event.
     if canonical == "approved" and statuses == {"status:approved", "status:draft"}:
-        client.request("DELETE", f"/issues/{number}/labels/status%3Adraft")
+        remove_status(client, number, "draft")
         issue = client.issue(number)
     if canonical in {"blocked", "needs-owner", "needs-primary"}:
         client.notify(number)
@@ -1759,36 +2717,66 @@ def guard_issue(cfg, client, number):
         actual = state(issue)
     except ValueError:
         actual = None
-    if actual == canonical:
-        # Runner stops already publish their job-bound reason (whose event is
-        # the approval ID). Only manual stops need this label-event notice.
-        if (canonical in {"blocked", "needs-owner", "needs-primary"}
-                and not has_role(cfg, event.get("actor", {}).get("login"), "runner")
-                and not any(
-                r["to"] == canonical and r.get("reason") in STOP_REASONS
-                and r["event"] == int(event["id"])
-                for r in records(cfg, client.comments(number), number))):
-            record = public_record(cfg, number, "label-stop", 0, canonical,
+    if canonical in {"blocked", "needs-owner", "needs-primary"}:
+        actor = event.get("actor", {}).get("login")
+        # Compare concrete logins: the owner can also hold the Product role.
+        noticed = actor == cfg["actors"]["runner"]
+        comments = client.comments(number)  # Re-read after the producer's label write.
+        remote = decision_records(cfg, client, issue, comments, observe_pr=False)
+        if actor == cfg["actors"]["workflow"]:
+            noticed = noticed or restoration_noticed(cfg, comments, number, event, canonical,
+                                                           verifier=WorkflowRecords(cfg, client))
+        noticed = noticed or any(r["job"] == "label-stop" and r["event"] == int(event["id"])
+                                 and r["to"] == canonical for r in remote)
+        if actor != cfg["actors"]["owner"] and actor in {
+                cfg["actors"]["product"], cfg["actors"]["workflow"]}:
+            previous = max((e for e in events if e.get("event") == "labeled"
+                            and e.get("label", {}).get("name", "").startswith("status:")
+                            and int(e["id"]) < int(event["id"])),
+                           key=lambda e: int(e["id"]), default=None)
+            previous = previous or event
+            noticed = noticed or any(
+                r["actor"] == actor and r["to"] == canonical
+                and r.get("reason") in STOP_REASONS
+                and r["reason"] != "approval_not_attested"
+                and stamp(r["timestamp"]) >= stamp(previous["created_at"])
+                for r in remote)
+        if not noticed:
+            if actual != canonical:
+                client.set_state(number, canonical)
+            record = workflow_record(cfg, number, "label-stop", 0, canonical,
                                    event=int(event["id"]), kind="guard",
                                    reason="owner_requested_stop")
             queue(cfg, record, role="workflow")
             flush(cfg, client)
+            return actual != canonical
+    if (canonical == "draft" and event is not None
+            and owner_draft_event(cfg, events) == event):
+        if statuses != {"status:draft"}:
+            client.set_state(number, "draft")
+            return True
+        return False
+    if actual == canonical:
         return False
     client.set_state(number, canonical)
-    record = public_record(
+    # The target may already be present, producing no new labeled event.
+    # Bind only to the newest matching workflow event, never another actor or label.
+    restored_event = None
+    try:
+        written = [e for e in client.events(number) if e.get("event") == "labeled"
+                   and e.get("actor", {}).get("login") == cfg["actors"]["workflow"]
+                   and e.get("label", {}).get("name") == "status:" + canonical]
+        if written:
+            restored_event = int(max(written, key=lambda e: int(e["id"]))["id"])
+    except Unavailable:
+        pass  # No identity is safer than claiming an unrelated event.
+    record = workflow_record(
         cfg,
         number,
         "guard",
         0,
         canonical,
-        event=max(
-            (
-                int(e["id"])
-                for e in events
-                if e.get("label", {}).get("name", "").startswith("status:")
-            ),
-            default=None,
-        ),
+        event=restored_event,
         kind="guard",
         reason="invalid_status_change",
     )
@@ -1830,7 +2818,7 @@ def trusted_gate(cfg, client, pr, *, strict_snapshot=False):
                 break
         if len(runs) != total:
             return "unavailable"
-        path = cfg.get("trusted_gate_workflow", ".github/workflows/pr-review-gate.yml")
+        path = cfg.get("trusted_gate_workflow", ".github/workflows/review-gate.yml")
         workflow = client.request(
             "GET", "/actions/workflows/" + urllib.parse.quote(Path(path).name)
         )
@@ -1901,7 +2889,7 @@ def pr_event(cfg, client, event):
     )
     managed = {}
     for issue in issues:
-        evidence = records(cfg, client.comments(issue), issue)
+        evidence = decision_records(cfg, client, client.issue(issue), observe_pr=False)
         if any(
             r["kind"] == "transition"
             and r["to"] == "dispatched"
@@ -1919,9 +2907,10 @@ def pr_event(cfg, client, event):
         raise Unavailable("PR targets an unsupported lifecycle base")
     if event["action"] == "closed":
         target = "merged" if pr["merged"] else "needs-owner"
+        gate = "not_checked"
     else:
         target = "pr-open"
-    gate = trusted_gate(cfg, client, pr)
+        gate = trusted_gate(cfg, client, pr)
     if pr.get("head", {}).get("repo", {}).get("full_name") != cfg["repository"]:
         raise Unavailable("Foreign PR cannot drive lifecycle state")
     if pr.get("user", {}).get("login") not in set(cfg["actors"].values()):
@@ -1938,6 +2927,7 @@ def pr_event(cfg, client, event):
             raise Unavailable("PR head has no trusted successful task review")
     # Validate every managed target before creating any transition intents.
     # Unmanaged links never enter the outbox or trigger a flush of older work.
+    queued = {}
     for issue, evidence in managed.items():
         if target == "merged" and state(client.issue(issue)) == "needs-owner":
             if not owner_merge_verified(cfg, issue, evidence, pr):
@@ -1961,12 +2951,49 @@ def pr_event(cfg, client, event):
             if os.environ.get("GITHUB_RUN_ID")
             else None,
         )
-        queue(cfg, record, role="workflow")
+        queued[issue] = queue(cfg, record, role="workflow")
     flush(cfg, client)
+    # GitHub handles closing keywords only for merges into the default branch.
+    # A rerun can find the synced transition even if the close itself failed.
+    default = event.get("repository", {}).get("default_branch")
+    if (target != "merged" or not isinstance(default, str) or not default
+            or pr["base"]["ref"] == default or client.role != "workflow"
+            or pr["number"] != number or pr.get("state") != "closed"
+            or pr["merged"] is not True or not pr.get("merge_commit_sha")):
+        return
+    for issue, path in queued.items():
+        if read(path)["status"] != "synced":
+            continue
+        current = client.issue(issue)
+        if current["state"] == "open" and state(current) == "merged":
+            client.request("PATCH", f"/issues/{issue}", {"state": "closed"})
 
 
 def core_body_changed(event):
     return "body" in event.get("changes", {})
+
+
+def guard_issue_event(cfg, client, number, event):
+    events = client.events(number)
+    issue = client.issue(number)
+    if is_support_issue(issue, events):
+        return
+    if finish_by_owner(cfg, client, number, events):
+        return
+    attest_approval(cfg, client, event)
+    if event.get("action") == "edited" and core_body_changed(event):
+        if state(issue) in {"approved", "dispatched"}:
+            record = workflow_record(
+                cfg,
+                issue["number"],
+                "scope-edit",
+                0,
+                "needs-owner",
+                reason="approved_scope_changed",
+            )
+            queue(cfg, record, role="workflow")
+            flush(cfg, client)
+    guard_issue(cfg, client, event["issue"]["number"])
 
 
 def main(argv=None):
@@ -2036,21 +3063,16 @@ def main(argv=None):
         if "pull_request" in event:
             pr_event(cfg, client, event)
         else:
-            attest_approval(cfg, client, event)
-            if event.get("action") == "edited" and core_body_changed(event):
-                issue = client.issue(event["issue"]["number"])
-                if state(issue) in {"approved", "dispatched"}:
-                    record = public_record(
-                        cfg,
-                        issue["number"],
-                        "scope-edit",
-                        0,
-                        "needs-owner",
-                        reason="approved_scope_changed",
-                    )
-                    queue(cfg, record, role=role)
-                    flush(cfg, client)
-            guard_issue(cfg, client, event["issue"]["number"])
+            number = event["issue"]["number"]
+            if os.environ.get("GITHUB_EVENT_NAME") == "issues" and (run_id := os.environ.get("GITHUB_RUN_ID")):
+                cfg["_issues_workflow_run"] = {"id": int(run_id),
+                                                "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"])}
+            try:
+                guard_issue_event(cfg, client, number, event)
+            except WorkflowRecordConflict as exc:
+                queue_workflow_conflict(cfg, client, client.issue(number), exc.event)
+                flush(cfg, client)
+                raise
     else:
         flush(cfg, client)
     return 0
@@ -2081,12 +3103,14 @@ def followups(cfg, job, client):
             )
             if record["status"] == "posted":
                 continue
-            marker = "<!-- agentic-followup-v1:" + identity + " -->"
+            marker = "Follow-up: " + identity
+            legacy_marker = "<!-- agentic-followup-v1:" + identity + " -->"
             matches = [
                 i
                 for i in client.pages("/issues?state=all")
-                if i.get("user", {}).get("login") == cfg["actors"]["product"]
-                and marker in (i.get("body") or "")
+                if (i.get("user") or {}).get("login") == cfg["actors"]["product"]
+                and (legacy_marker in (i.get("body") or "")
+                     or marker in (i.get("body") or "").splitlines())
             ]
             if matches:
                 record.update(status="posted", issue=matches[0]["number"])
@@ -2099,8 +3123,8 @@ def followups(cfg, job, client):
                     f"Minor follow-up from #{binding['issue']}, job `{job['id']}`, "
                     f"round {review['round']}, finding {index + 1}.\n"
                     f"Reviewed commit: `{review['head']}`.\n"
-                    "The finding detail is retained privately. Primary triage is required; no approval implied.\n"
-                    + marker
+                    "Primary triage is required; no approval implied.\n"
+                    + finding_notice(cfg, [finding]) + "\n" + marker
                 )
                 try:
                     created = client.request(
@@ -2134,7 +3158,7 @@ def admit_phase(config_path, job):
             "created", "checking", "auto_merge_enabled", "direct_merge_recheck",
         }
         if (
-            issue["state"] != "open"
+            not can_start(issue)
             or (issue.get("body") or "") != job["assignment"]["task_text"]
             or current
             not in ({
@@ -2145,14 +3169,24 @@ def admit_phase(config_path, job):
                 "changes-requested",
             } | ({"pr-open"} if published else set()))
         ):
-            raise ValueError("Admission changed; owner reconciliation required")
-        dispatches = [
-            r
-            for r in records(cfg, client.comments(binding["issue"]), binding["issue"])
-            if r["to"] == "dispatched"
-        ]
+            raise IntegrityError("Admission changed; owner reconciliation required")
+        pr = job.get("integration", {}).get("pr")
+        try:
+            evidence = decision_records(cfg, client, issue, pr_numbers=(pr,) if pr else (),
+                                        pr_client=pull_request_client(cfg))
+        except WorkflowRecordConflict as exc:
+            queue_workflow_conflict(cfg, client, issue, exc.event)
+            flush(cfg, client)
+            raise
+        except Unavailable as exc:
+            # Once the issue read succeeds, missing decision evidence cannot
+            # authorize another phase through the offline compatibility path.
+            raise IntegrityError("Lifecycle decision evidence unavailable") from exc
+        if not can_start(issue, evidence):
+            raise IntegrityError("Admission changed; owner reconciliation required")
+        dispatches = [r for r in evidence if r["to"] == "dispatched"]
         if not dispatches or dispatches[-1]["job"] != job["id"]:
-            raise ValueError("Dispatch ownership changed")
+            raise IntegrityError("Dispatch ownership changed")
         return True
     except Unavailable:
         return False
