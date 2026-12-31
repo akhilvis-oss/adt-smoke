@@ -956,11 +956,17 @@ def finding_notice(cfg, findings):
     return text
 
 
+AGENT_COMPATIBILITY_CAUSES = frozenset({
+    "Agent compatibility check failed.",
+    "Worker agent compatibility check failed.",
+    "Reviewer agent compatibility check failed.",
+})
+
+
 def prerequisite_cause(value):
     """Accept only the runner's fixed prerequisite diagnostics, never raw errors."""
-    if isinstance(value, str) and (value in {
+    if isinstance(value, str) and (value in AGENT_COMPATIBILITY_CAUSES or value in {
         "Configured command program unavailable or not executable.",
-        "Agent compatibility check failed.",
         "Assignment safety preflight failed.",
         "Runner required checks unavailable or failed.",
     } or re.fullmatch(r"Configured (?:command|version_command|required check [1-9][0-9]{0,5}) "
@@ -978,7 +984,7 @@ def notice_body(cfg, client, entry):
     cause = prerequisite_cause(context.get("prerequisite_cause"))
     if record.get("reason") == "prerequisite_failed" and cause:
         extra += cause + "\n\n"
-        if cause == "Agent compatibility check failed.":
+        if cause in AGENT_COMPATIBILITY_CAUSES:
             extra += ("The agent CLI's version check failed: the installed CLI may have changed, "
                       "or its version command didn't run. Compare it with the runner's pinned `version_pattern`.\n\n")
     if (record["kind"] == "review" and context.get("findings")
@@ -1806,6 +1812,15 @@ def flush(cfg, client, *, pr_client=None):
                         entry.update(status="superseded", error="rejected_approval_state_changed")
                         save(path, entry)
                         continue
+                    # On retry the removal may have left no status for state() to read.
+                    events = client.events(record["issue"]) if record["kind"] == "approval" else None
+                    if events is not None and any(
+                        int(e["id"]) > record["event"] and e.get("event") == "unlabeled"
+                        and isinstance(e.get("label"), dict) and e["label"].get("name") == "status:approved" for e in events
+                    ):
+                        entry.update(status="superseded", error="approval_removed")
+                        save(path, entry)
+                        continue
                     current = state(remote_issue)
                     # A PR-open event may arrive after the runner handed the
                     # story to the owner. Guard transport too, so queued intents
@@ -1816,7 +1831,7 @@ def flush(cfg, client, *, pr_client=None):
                         save(path, entry)
                         continue
                     canonical, latest = canonical_state(
-                        cfg, client.events(record["issue"])
+                        cfg, events if events is not None else client.events(record["issue"])
                     )
                     if (story_stop and latest is not None and int(latest["id"]) > record["event"]
                             and (canonical != "needs-owner"
@@ -2436,8 +2451,42 @@ def _attest_approval(cfg, client, event):
                          if e.get("event") == "labeled"
                          and e.get("label", {}).get("name") == "status:approved"
                          and matches(e.get("created_at"))]
-    if latest is not None and not matches(latest.get("created_at")):
-        ignore_snapshot()
+    skewed = latest is not None and not matches(latest.get("created_at"))
+    if skewed:
+        latest_time = instant(latest.get("created_at"))
+        allowance = dt.timedelta(seconds=2)
+        if (
+            not owner
+            or event.get("action") != "labeled"
+            or event.get("label", {}).get("name") != "status:approved"
+            or canonical != "approved"
+            or snapshot_time is None
+            or latest_time is None
+            or not dt.timedelta(0) < latest_time - snapshot_time <= allowance
+            or not isinstance(issue.get("body"), str)
+            or issue["body"] != live.get("body")
+        ):
+            ignore_snapshot()
+
+        # A delayed webhook can postdate its own label. Its snapshot must be
+        # newer than every prior status addition and removal of status:approved.
+        for item in events:
+            action = item.get("event")
+            if item is latest or action not in ("labeled", "unlabeled"):
+                continue
+            name = item.get("label", {}).get("name", "")
+            if not name.startswith("status:"):
+                continue
+            # Removing another status during a label swap cannot start or end an approval.
+            if action == "unlabeled" and name != "status:approved":
+                continue
+            when = instant(item.get("created_at"))
+            if int(item["id"]) < int(latest["id"]) and (when is None or when >= snapshot_time):
+                ignore_snapshot()
+            # Another approval within two seconds in either direction is ambiguous.
+            if (action == "labeled" and name == "status:approved"
+                    and when is not None and abs(when - snapshot_time) <= allowance):
+                ignore_snapshot()
     # IDs identify cycles, but the webhook has no label-event ID. When multiple
     # cycles share a timestamp, its body must also agree with the live snapshot;
     # otherwise an old webhook could attest a newer event with obsolete scope.
@@ -2473,10 +2522,12 @@ def _attest_approval(cfg, client, event):
         if e.get("event") == "labeled"
         and e.get("label", {}).get("name") == "status:approved"
         and e.get("actor", {}).get("login") == cfg["actors"]["owner"]
-        and matches(e.get("created_at"))
+        and (e is latest if skewed else matches(e.get("created_at")))
         and int(e["id"]) > boundary
     ]
     if len(candidates) != 1 or latest != candidates[0] or canonical != "approved":
+        if skewed:
+            ignore_snapshot()
         reject_labels("Approval event snapshot is unavailable or ambiguous; re-approve")
     if (issue.get("user") or {}).get("login") not in {cfg["actors"]["owner"], cfg["actors"]["product"]}:
         reject_labels(STOP_REASONS["story_author_untrusted"], "story_author_untrusted")
@@ -2651,7 +2702,22 @@ def label_rejected_story(cfg, client, number, rejected):
     return False
 
 
+def _wait_for_status_change():
+    time.sleep(1)
+
+
 def guard_issue(cfg, client, number, *, rejected_approval=None):
+    result = _guard_issue_once(cfg, client, number, rejected_approval, recheck=False)
+    if result is not None:
+        return result
+    # The runner adds the new status before removing the old one. Replay the
+    # whole decision so a concurrent owner action gets its usual handling.
+    _wait_for_status_change()
+    return _guard_issue_once(cfg, client, number, rejected_approval, recheck=True)
+
+
+def _guard_issue_once(cfg, client, number, rejected_approval, *, recheck):
+    """Return None only when an ordinary restoration needs a second look."""
     events = client.events(number)
     issue = client.issue(number)
     if is_support_issue(issue, events):
@@ -2713,10 +2779,18 @@ def guard_issue(cfg, client, number, *, rejected_approval=None):
         issue = client.issue(number)
     if canonical in {"blocked", "needs-owner", "needs-primary"}:
         client.notify(number)
+    if (canonical == "draft" and event is not None
+            and owner_draft_event(cfg, events) == event):
+        if statuses != {"status:draft"}:
+            client.set_state(number, "draft")
+            return True
+        return False
     try:
         actual = state(issue)
     except ValueError:
         actual = None
+    if not recheck and actual != canonical:
+        return None
     if canonical in {"blocked", "needs-owner", "needs-primary"}:
         actor = event.get("actor", {}).get("login")
         # Compare concrete logins: the owner can also hold the Product role.
@@ -2750,14 +2824,20 @@ def guard_issue(cfg, client, number, *, rejected_approval=None):
             queue(cfg, record, role="workflow")
             flush(cfg, client)
             return actual != canonical
-    if (canonical == "draft" and event is not None
-            and owner_draft_event(cfg, events) == event):
-        if statuses != {"status:draft"}:
-            client.set_state(number, "draft")
-            return True
-        return False
     if actual == canonical:
-        return False
+        if not recheck:
+            return False
+        # An older runner event cannot excuse a later status addition, or a
+        # removal of its own status: whoever put that back may lack permission.
+        latest = max((e for e in events
+                      if e.get("event") == "labeled"
+                      and e.get("label", {}).get("name", "").startswith("status:")
+                      or e.get("event") == "unlabeled"
+                      and e.get("label", {}).get("name") == "status:" + canonical),
+                     key=lambda e: int(e["id"]), default=None)
+        if (event is not None and event == latest
+                and event.get("actor", {}).get("login") == cfg["actors"]["runner"]):
+            return False
     client.set_state(number, canonical)
     # The target may already be present, producing no new labeled event.
     # Bind only to the newest matching workflow event, never another actor or label.
